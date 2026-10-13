@@ -1,0 +1,580 @@
+# Alt Proje 1 — Çekirdek Pipeline Motoru: Tasarım Dokümanı
+
+- **Tarih:** 2026-10-13
+- **Durum:** Taslak — kullanıcı incelemesi bekleniyor
+- **Çalışma adı:** paket `dmodel`, komut satırı aracı `dmodel` (isim sonradan değiştirilebilir)
+
+---
+
+## 0. Proje bağlamı
+
+### 0.1 Amaç
+
+Bir sinir ağının katmanlarını aynı yerel ağdaki (LAN) birden fazla bilgisayara dağıtarak **pipeline parallelism** ile eğiten, açık kaynak bir orkestrasyon aracı. Proje aynı zamanda bir **tez/makale** çalışmasıdır.
+
+- **Birincil kullanım:** Hiçbir makineye tek başına sığmayan hazır bir modeli (ör. Hugging Face, LoRA ile) birkaç sıradan bilgisayarda birlikte **fine-tune** etmek.
+- **İkincil kullanım:** Kullanıcının kendi yazdığı modeli sıfırdan eğitmek. Pratikte büyük modeller için aylar süreceğinden ikincildir; ancak geliştirme ve test aracı olarak birincil öneme sahiptir.
+- **Hedef ortam:** Ev, ofis veya okul laboratuvarında aynı LAN'daki birkaç bilgisayar. İnternet üzerinden çalışma hedef değildir (gerekirse Tailscale/WireGuard gibi bir VPN ile kod değişmeden yapılabilir).
+
+### 0.2 Alt projeler
+
+| # | Alt proje | Çıktı |
+|---|---|---|
+| **1** | **Çekirdek pipeline motoru** (bu doküman) | Kullanıcının blok listesi olarak yazdığı bir modeli birkaç makinede eğiten sistem |
+| 2 | Fine-tune katmanı | Hugging Face adaptörleri (GPT-2, Llama ailesi), makine başına kısmi ağırlık yükleme, LoRA, fp16/bf16, LoRA birleştirip HF formatında dışa aktarma, basit dağıtık `generate` |
+| 3 | Tez katkıları | **K1:** Ajanla üretilen, doğrulayıcıyla garanti altına alınan model bölme adaptörleri. **K2:** Ölçüme dayalı (ajansız, DP), farklı güçteki makinelere ve LoRA'ya duyarlı bölme |
+
+Sıra: 1 → 2 → (3'teki K1 ve K2 paralel). Alt proje 1, 2 ve 3'ün ihtiyaç duyduğu kancaları (bkz. §10) baştan içerir.
+
+### 0.3 Tez kararı (B seçeneği)
+
+İki ana katkı, blok listesi üzerinden birbirine bağlanır:
+
+```
+                 K1 (ajanlı)                              K2 (ajansız)
+          ┌──────────────────────────┐      ┌───────────────────────────────────┐
+ model ──▶│  Ajan  ──▶  Doğrulayıcı  │─────▶│  Profiler ──▶ maliyetler ──▶  DP  │──▶ bölme planı ──▶ eğitim
+ kodu     │  "nereden kesilebilir?"  │ blok │       "nereden kesilmeli?"        │
+          └──────────────────────────┘ list.└───────────────────────────────────┘
+           geliştirme sırasında, bir kez      her eğitimden önce, saniyeler içinde
+```
+
+- Ajan **asla eğitim sırasında çalışmaz**; ürettiği adaptör doğrulanıp repoya normal kod olarak girer.
+- K1 kapsamı: yalnızca HF decoder-only (causal LM) modeller. Değerlendirme: bilinen ~10–15 aile + ezberlenemeyecek modeller (ajanın bilgi kesim tarihinden sonra çıkmış mimariler, bizim yazdığımız modeller, isimleri değiştirilmiş kod).
+- K1 tıkanırsa tez K2 ile ayakta kalır.
+
+### 0.4 Geliştirme ortamı kısıtları
+
+- Tek geliştirme makinesi: Windows 11, Ryzen 7 6800H, 15 GB RAM, RTX 3060 Laptop (6 GB).
+- NCCL Windows'ta yok → iletişim katmanı kendi TCP protokolümüz.
+- Çok makineli testler: aynı bilgisayarda birden fazla süreç (localhost) ve Docker/WSL ile Linux konteynerleri.
+- İleride okul laboratuvarında gerçek çok makineli deneme ihtimali var.
+
+---
+
+## 1. Alt proje 1'in amacı ve başarı kriterleri
+
+**Amaç:** Kullanıcının blok listesi olarak tanımladığı bir PyTorch modelini, 2–4 worker'a bölüp senkron pipeline ile eğiten; tek bilgisayarda (localhost) ve gerçek LAN'da **aynı kod yoluyla** çalışan motor.
+
+**Başarı kriterleri** (her biri bir testle doğrulanır, bkz. §8):
+
+1. **Eşdeğerlik:** Aynı model, aynı seed ve aynı global batch ile pipeline eğitimi (2–4 stage, M = 1–8, GPipe ve 1F1B) tek süreçli eğitimle CPU fp32'de aynı sonucu verir: kayıp, tüm gradyanlar ve N adım sonraki ağırlıklar tolerans içinde eşittir (`torch.testing.assert_close` varsayılan fp32 toleransları).
+2. **Çalışma modları:** `launch-local` ile tek bilgisayarda 3 süreçte, Docker Compose ile 3 Linux konteynerinde ve Windows + Linux karışık ortamda eğitim tamamlanır.
+3. **Hata ve devam:** Bir worker adımın ortasında öldürüldüğünde iş temiz şekilde durur; son checkpoint'ten devam edilen eğitimin sonucu kesintisiz eğitimle eşdeğerdir.
+4. **Ölçüm:** Her çalıştırma bir sonuç klasörü üretir (adım başına metrikler + Perfetto'da açılabilen zaman çizelgesi).
+5. **CI:** Birim, eşdeğerlik ve localhost entegrasyon testleri GitHub Actions'ta Linux ve Windows üzerinde CPU ile geçer.
+
+---
+
+## 2. Kapsam
+
+**Kapsam içinde:**
+- Blok listesi model sözleşmesi, `meta` cihazda bellek harcamadan yapı çıkarma
+- Bölme planı: parametre sayısına göre eşit bölme ve elle verilen sınırlar
+- Kendi asyncio TCP taşıma katmanı (kontrol + veri), paylaşılan token ile kimlik doğrulama
+- Senkron pipeline; GPipe ve 1F1B zamanlamaları
+- Koordinatör, worker, stage çalıştırıcı
+- Bağlı ağırlıklar (stage'ler arası), isteğe bağlı global gradyan normu kırpma
+- CPU ve CUDA cihazları
+- Checkpoint / devam, hata tespiti ve temiz durdurma
+- Ölçüm, kayıt, Chrome Trace dışa aktarımı
+- Eşdeğerlik karşılaştırma aracı (K1'in doğrulayıcısının temeli)
+- CLI: `coordinator`, `worker`, `launch-local`; TOML yapılandırma
+- Örnek model: küçük bir GPT tarzı transformer
+
+**Kapsam dışı (bu alt projede):**
+- Hugging Face adaptörleri, LoRA, fp16/bf16 karma hassasiyet, dışa aktarma, dağıtık `generate` → Alt proje 2
+- Profiler, DP bölme algoritması, ajan → Alt proje 3
+- Asenkron pipeline (PipeDream), interleaved / zero-bubble zamanlamalar
+- Data parallelism ile hibrit kullanım
+- Elastik eğitim (bir makine düşünce kalanlarla devam)
+- İnternet / NAT traversal / şifreleme (VPN ile çözülür)
+- Çok kullanıcılı dağıtık çıkarım servisi
+- Otomatik graf çıkarma (torch.fx / torch.export)
+
+---
+
+## 3. Mimari genel bakış
+
+```
+                    ┌───────────────────────┐
+                    │     KOORDİNATÖR       │   kayıt, bölme planı,
+                    │    (orkestratör)      │   adım yönetimi, izleme, ölçüm toplama
+                    └───┬────────┬────────┬─┘
+     KONTROL KATMANI    │        │        │    küçük JSON mesajları
+     ───────────────────┼────────┼────────┼──
+               ┌────────▼─┐  ┌───▼──────┐  ┌──▼───────┐
+               │ Worker A │─▶│ Worker B │─▶│ Worker C │   ara çıktılar (+ etiketler) →
+               │ Stage 0  │◀─│ Stage 1  │◀─│ Stage 2  │   ← gradyanlar
+               └──────────┘  └──────────┘  └──────────┘
+     VERİ KATMANI: büyük tensörler, ikili, worker'dan worker'a doğrudan
+```
+
+**İlkeler:**
+- Tensörler **asla** koordinatörden geçmez.
+- Ağdan **asla pickle** ile veri alınmaz; tensörler ham bayt + açık başlıkla taşınır.
+- Localhost modu ile gerçek LAN modu aynı kodu çalıştırır; yalnızca adresler değişir.
+- Senkron pipeline: her adım sonunda tüm mikro-batch'ler bitmeden ağırlık güncellenmez → tek makinedeki eğitimle matematiksel olarak eşdeğer.
+
+| Bileşen | Sorumluluk |
+|---|---|
+| `spec` | Model sözleşmesi (`ModelSpec`), `meta` cihazda blok bilgisi çıkarma, blok inşası |
+| `partition` | Bölme planı veri yapısı ve v1 stratejileri; Alt proje 3'ün DP'si buraya takılır |
+| `transport` | Mesaj formatı, tensör (de)serileştirme, asyncio TCP, bellek içi test taşıyıcısı, posta kutusu, kimlik doğrulama |
+| `schedule` | Saf zamanlama fonksiyonları (GPipe, 1F1B) ve simülatör |
+| `stage` | Bir stage'in ileri/geri geçişi, optimizer adımı |
+| `worker` | Koordinatöre bağlanma, stage'i kurma ve çalıştırma, kalp atışı |
+| `coordinator` | Kayıt, planlama, dağıtım, adım yönetimi, checkpoint koordinasyonu, hata yönetimi |
+| `checkpoint` | Blok bazlı kayıt/yükleme, manifest |
+| `metrics` | Olay kaydı, saat senkronu, metrik dosyaları, trace dışa aktarımı |
+| `verify` | Eşdeğerlik karşılaştırma aracı |
+| `cli`, `config` | Komut satırı ve TOML yapılandırma |
+
+---
+
+## 4. Bileşen tasarımları
+
+### 4.1 Model sözleşmesi (`ModelSpec`)
+
+Model, **sıralı bloklar** olarak tanımlanır. Her blok bir önceki bloğun çıktısını girdi olarak alır. Kesme noktaları yalnızca bloklar arasıdır.
+
+```python
+class ModelSpec(Protocol):
+    def num_blocks(self) -> int: ...
+    def build_block(self, index: int) -> nn.Module: ...
+    def loss(self, output, labels) -> torch.Tensor: ...
+    def tied_parameters(self) -> list[list[tuple[int, str]]]:   # opsiyonel, varsayılan []
+        ...
+```
+
+Kullanıcı tarafında örnek:
+
+```python
+# examples/tiny_gpt/model.py
+class TinyGPTSpec:
+    def __init__(self, cfg): self.cfg = cfg
+    def num_blocks(self):    return self.cfg["n_layers"] + 2          # embedding + bloklar + çıkış
+    def build_block(self, i):
+        if i == 0:                      return Embedding(self.cfg)
+        if i == self.num_blocks() - 1:  return LMHead(self.cfg)
+        return TransformerBlock(self.cfg)
+    def loss(self, logits, labels):
+        return F.cross_entropy(logits.flatten(0, 1), labels.flatten())
+
+def spec(cfg): return TinyGPTSpec(cfg)
+```
+
+> **Sohbetteki taslaktan fark:** Sohbette `build_blocks(cfg) -> list` biçimi konuşulmuştu. Spec'te **blok başına inşa** (`build_block(i)`) seçildi. Nedeni: her worker yalnızca kendi bloklarını *gerçekten* inşa edebilsin ve rastgele başlatma blok başına seed ile deterministik olsun (aşağıda). Liste döndüren biçimde bir worker'ın tüm modeli inşa etmesi gerekirdi.
+
+**Bloklar arası sözleşme:**
+- Bir blok `Tensor` veya `tuple[Tensor, ...]` alır ve döndürür. Ağa giden budur.
+- Kayan noktalı (floating) tensörler gradyan taşır; tamsayı tensörler (ör. token id'leri, maske) gradyansız "yolcu" olarak geçer.
+
+**Yapı çıkarma (`meta` cihaz):** Koordinatör her blok için `with torch.device("meta"): spec.build_block(i)` çalıştırır. Ağırlıklar için bellek ayrılmaz. Buradan `BlockInfo(index, param_count, param_bytes, param_names)` listesi çıkar; bölme planı bu listeyi kullanır.
+
+**Gerçek inşa ve deterministik başlatma:** Worker kendi blokları için:
+```python
+torch.manual_seed(base_seed + i)        # blok başına seed
+block = spec.build_block(i).to(device)
+```
+Tek süreçli referans eğitim de **aynı yardımcı fonksiyonla** (blok başına seed) kurulur. Böylece hangi bölme planı kullanılırsa kullanılsın başlangıç ağırlıkları aynıdır — eşdeğerlik testinin ön koşulu.
+
+**Bağlı ağırlıklar:** `tied_parameters()` örn. `[[(0, "tok_emb.weight"), (9, "head.weight")]]` döndürür.
+- Grup üyeleri aynı stage'deyse: parametreler aynı `nn.Parameter` nesnesine bağlanır.
+- Farklı stage'lerdeyse: (1) başlangıçta en küçük blok indeksine sahip stage değeri diğerlerine gönderir; (2) her adımda optimizer adımından önce ilgili stage'ler gradyanlarını veri katmanı üzerinden karşılıklı gönderip toplar. Böylece kopyalar her zaman eşit kalır.
+
+**Kod dağıtımı:** Model kodu ağdan gönderilmez. Kullanıcının modül dosyası her makinede bulunmalıdır (ör. aynı repo klonlanır). Kayıt sırasında modül dosyasının SHA-256 özeti, `dmodel`, `torch` ve Python (major.minor) sürümleri karşılaştırılır; uyuşmazlık kaydı reddeder.
+
+### 4.2 Bölme planı (`partition`)
+
+```python
+@dataclass(frozen=True)
+class StageAssignment:
+    stage_id: int
+    worker_id: str
+    block_start: int      # dahil
+    block_end: int        # hariç
+
+@dataclass(frozen=True)
+class PartitionPlan:
+    stages: list[StageAssignment]     # stage_id sırasıyla
+
+class Partitioner(Protocol):
+    def plan(self, blocks: list[BlockInfo], workers: list[WorkerInfo]) -> PartitionPlan: ...
+```
+
+- **v1 stratejileri:**
+  - `equal_params`: en kalabalık stage'in parametre sayısını en aza indiren ardışık bölme. Bu klasik "doğrusal bölme" problemidir ve küçük bir DP ile kesin çözülür (K2 aynı yapıyı ölçülmüş maliyetlerle genelleştirir).
+  - `manual`: config'teki sınırlar, ör. `[0, 4, 7, 10]`.
+- **Worker → stage eşleşmesi (v1):** `partition.worker_order` verilmişse o sıra (worker adlarıyla), verilmemişse kayıt sırası.
+- **Doğrulama:** aralıklar ardışık, boşluksuz, tüm blokları kapsıyor ve hiçbir stage boş değil.
+- Alt proje 3'ün DP bölücüsü aynı `Partitioner` arayüzünü uygular.
+
+### 4.3 Taşıma katmanı (`transport`)
+
+**Mesaj formatı** (kontrol ve veri katmanı için ortak):
+
+```
+┌──────────┬─────────┬────────┬──────────────┬───────────────┬────────────────┬──────────────┐
+│ magic 4B │ ver 1B  │ tip 1B │ başlık uz. 4B│ yük uzun. 8B  │ JSON başlık    │ ham yük      │
+│ "DMDL"   │         │        │ (uint32 LE)  │ (uint64 LE)   │ (UTF-8)        │ (tensör bayt)│
+└──────────┴─────────┴────────┴──────────────┴───────────────┴────────────────┴──────────────┘
+```
+
+- **Kontrol mesajları:** yalnızca JSON başlık, yük boş.
+- **Tensör mesajları:** JSON başlık örneği:
+  ```json
+  {"kind": "act", "step": 12, "mb": 3,
+   "tensors": [{"dtype": "float32", "shape": [4, 128, 256], "nbytes": 524288, "requires_grad": true}],
+   "aux":     [{"dtype": "int64",   "shape": [4, 128],      "nbytes": 4096}]}
+  ```
+  Yük, tensörlerin ardışık (contiguous) CPU baytlarının birleşimidir. `aux` alanı etiketler gibi bloklara girmeyen yolcu tensörler içindir.
+- **Çözme:** `torch.frombuffer(...).reshape(shape)`; izin verilen `dtype` beyaz listesi dışındaki her şey reddedilir. Bayt sırası little-endian; el sıkışmada kontrol edilir.
+- **Sınırlar:** Yapılandırılabilir azami mesaj boyutu (varsayılan 2 GiB) — bozuk/kötü niyetli başlıklara karşı.
+
+**Kimlik doğrulama:** Bağlantı açılınca sunucu rastgele bir `nonce` gönderir; istemci `HMAC-SHA256(token, nonce)` ile cevap verir. Token config'e yazılmaz, ortam değişkeninden okunur (`DMODEL_TOKEN`). Şifreleme kapsam dışıdır.
+
+**İş parçacığı modeli:**
+- Her süreçte bir **IO iş parçacığı** kendi asyncio döngüsünü çalıştırır: bağlantıları kabul eder, gelen mesajları çözüp posta kutusuna koyar, giden mesajları gönderir.
+- **Hesaplama** ana iş parçacığında, düz senkron PyTorch koduyla yürür. PyTorch ağır işlemlerde GIL'i bıraktığı için ağ trafiği hesaplamayla üst üste biner.
+- GPU tensörleri gönderilmeden önce CPU'ya (pinned bellek) kopyalanır, alınınca hedef cihaza taşınır.
+
+**Arayüz:**
+
+```python
+class Transport(Protocol):
+    def send(self, peer: str, msg: Message) -> None: ...      # bloklamaz; IO thread'e kuyruklar
+    @property
+    def mailbox(self) -> Mailbox: ...
+
+class Mailbox:
+    def get(self, key: tuple, timeout: float) -> Message: ... # thread-safe; zaman aşımında hata
+```
+
+Posta kutusu anahtarı: `(kind, step, mb)` — örn. `("act", 12, 3)`, `("grad", 12, 3)`. Kilitlenme (deadlock) olmaz çünkü alma işlemi arka planda sürekli çalışır.
+
+**Uygulamalar:** `TcpTransport` (gerçek) ve `MemoryTransport` (testler için bellek içi kuyruklar, aynı arayüz).
+
+**Bağlantı topolojisi:** Her worker veri katmanı için bir port dinler. Koordinatör planı dağıtırken her stage'e komşularının (önceki/sonraki) adresini verir; bağlı ağırlık grubu olan stage'ler de birbirine bağlanır. Worker'lar koordinatöre bağlanır (koordinatör dinler).
+
+### 4.4 Zamanlayıcı (`schedule`)
+
+```python
+@dataclass(frozen=True)
+class Action:
+    kind: Literal["F", "B"]
+    mb: int
+
+def gpipe(num_stages: int, stage_id: int, num_microbatches: int) -> list[Action]: ...
+def one_f_one_b(num_stages: int, stage_id: int, num_microbatches: int) -> list[Action]: ...
+def simulate(schedules: list[list[Action]], f_cost: list[float], b_cost: list[float]) -> SimResult: ...
+```
+
+- **GPipe:** tüm `F`'ler, ardından tüm `B`'ler.
+- **1F1B:** stage `s` için ısınma `S − s − 1` ileri; ardından bir ileri/bir geri; sonunda kalan geriler.
+- **`simulate`:** stage başına maliyetlerle zaman çizelgesini, toplam süreyi, boşta kalma oranını ve stage başına en yüksek eşzamanlı mikro-batch sayısını hesaplar. Testlerde ve tez deneylerinde kullanılır.
+
+Örnek (S = 3, M = 4, birim maliyet):
+
+```
+GPipe                                  1F1B
+S0: F1 F2 F3 F4 ·  ·  ·  ·  B1 B2 B3 B4    S0: F1 F2 F3 ·  ·  B1 F4 B2 ·  B3 ·  B4
+S1: ·  F1 F2 F3 F4 ·  ·  B1 B2 B3 B4 ·     S1: ·  F1 F2 ·  B1 F3 B2 F4 B3 ·  B4 ·
+S2: ·  ·  F1 F2 F3 F4 B1 B2 B3 B4 ·  ·     S2: ·  ·  F1 B1 F2 B2 F3 B3 F4 B4 ·  ·
+Boşta kalma oranı: (S−1)/(M+S−1) = %33     Aynı oran; S0 en fazla 3 (=S) mikro-batch tutar (GPipe: 4 = M)
+```
+
+### 4.5 Stage çalıştırıcı (`stage`)
+
+Durum: sahip olunan bloklar (`nn.Sequential`), optimizer, isteğe bağlı LR scheduler, mikro-batch başına saklanan `(girdi, çıktı)` ve son stage için kayıplar.
+
+**`F(mb)`:**
+1. Girdi: stage 0 ise veri yükleyicinin mikro-batch'i; değilse `mailbox.get(("act", step, mb))`. İlk stage dışındaki kayan noktalı girdilerde `requires_grad_()`.
+2. `out = blocks(girdi)`
+3. Son stage ise `loss = spec.loss(out, labels) / M`; değilse `send(next, ("act", step, mb), out.detach(), aux=labels)`.
+4. `(girdi, out)` geri geçiş için saklanır.
+
+**`B(mb)`:**
+1. Son stage ise `loss.backward()`; değilse `grad = mailbox.get(("grad", step, mb))` ve `torch.autograd.backward(out, grad)`.
+2. İlk stage değilse girdinin gradyanları `send(prev, ("grad", step, mb), girdi.grad)`. Yalnızca başlıkta `requires_grad: true` işaretli tensörler için gradyan gönderilir; bunlardan biri kullanılmadığı için `None` kaldıysa aynı şekilde sıfır tensör gönderilir.
+3. Saklanan tensörler serbest bırakılır.
+
+**Adım sonu:**
+1. Bağlı ağırlık gradyanlarının toplanması (varsa).
+2. `max_grad_norm` ayarlıysa: stage yerel gradyan kare toplamını koordinatöre gönderir → koordinatör toplayıp global normu döner → stage'ler aynı katsayıyla kırpar.
+3. `optimizer.step()`, `scheduler.step()` (varsa), `zero_grad()`.
+4. Son stage adım kaybını (M mikro-batch toplamı) koordinatöre bildirir.
+
+### 4.6 Veri yükleme
+
+- Kullanıcı `data.fn` ile `batches(cfg, seed) -> Iterator[tuple[inputs, labels]]` sağlar; her eleman bir **global batch**tir.
+- Yalnızca stage 0 veri okur; global batch 0. boyut boyunca M mikro-batch'e bölünür (global batch M'ye tam bölünmelidir).
+- Etiketler aktivasyonlarla `aux` olarak taşınır (ör. 4×128 int64 ≈ 4 KB; ihmal edilebilir).
+- Checkpoint'te tüketilen batch sayısı saklanır; devamda o kadar batch atlanır (v1 için basit ve yeterli).
+
+### 4.7 Koordinatör (`coordinator`)
+
+**Durum makinesi:**
+
+```
+WAITING_FOR_WORKERS → PLANNING → DEPLOYING → DRY_RUN → TRAINING ⇄ CHECKPOINTING → DONE
+          │               │           │          │           │
+          └───────────────┴───────────┴──────────┴───────────┴──────────▶ ABORTED
+```
+
+- **WAITING_FOR_WORKERS:** Kayıtları kabul eder: worker kimliği, host adı, cihaz ve bellek, sürümler, kod özeti, veri katmanı adresi. Kayıt sırasında **saat farkı** ölçülür (Cristian yöntemi: birkaç ping, en kısa gidiş-dönüş seçilir). `expected_workers` sayısına ulaşınca devam.
+- **PLANNING:** `meta` cihazda `BlockInfo` listesini çıkarır, `Partitioner` ile plan yapar, planı `plan.json` olarak yazar.
+- **DEPLOYING:** Her worker'a atamasını, komşu adreslerini ve çalışma ayarlarını gönderir; worker'lar blokları inşa edip komşulara bağlanınca `READY` der. Checkpoint'ten devam ediliyorsa yükleme bu aşamada yapılır.
+- **DRY_RUN:** İlk batch ile tam bir deneme adımı çalıştırılır: ileri, geri ve `lr = 0` ile optimizer adımı (optimizer durumlarının belleği de ölçülsün diye; `lr = 0` iken SGD/Adam/AdamW ağırlıkları değiştirmez). Ardından gradyanlar sıfırlanır, optimizer yeniden kurulur, RNG durumları ve veri okuyucu deneme öncesine döndürülür; böylece deneme adımı eğitim sonucunu etkilemez. Bellek yetersizliği (OOM) veya başka bir hata hangi stage'de olduğu belirtilerek raporlanır.
+- **TRAINING:** Koordinatör **her adımı yönetir**: `STEP k` → stage'ler zamanlamayı çalıştırır → (gerekirse global norm alışverişi) → `DONE k` (+ kayıp, metrikler). Adım başına bir kontrol gidiş-dönüşü (milisaniyeler) adım süresinin (saniyeler) yanında ihmal edilebilir; adım sınırında checkpoint ve durdurma kolaylaşır.
+- **CHECKPOINTING:** Her `checkpoint.every_steps` adımda; bkz. §4.9.
+
+### 4.8 Worker (`worker`)
+
+```
+dmodel worker --name lab-pc-1 --coordinator 192.168.1.10:29500 --listen 0.0.0.0:29501 --device cuda:0
+```
+
+1. Koordinatöre bağlanır, kimlik doğrular, kayıt olur (ad — varsayılan host adı —, donanım, sürümler, kod özeti). Aynı adla ikinci kayıt reddedilir.
+2. Atamayı alır; kullanıcı modülünü içe aktarır, kendi bloklarını inşa eder, optimizer'ı kurar.
+3. Komşulara bağlanır; `READY`.
+4. Koordinatör komutlarıyla stage çalıştırıcıyı yürütür.
+5. Düzenli kalp atışı gönderir. Koordinatör bağlantısı koparsa kendini kapatır (sahipsiz süreç kalmaz).
+
+### 4.9 Checkpoint (`checkpoint`)
+
+- **Ne zaman:** Yalnızca adım sınırında (tüm stage'ler aynı adımda, optimizer adımından sonra).
+- **Protokol:** Koordinatör `SAVE k` gönderir → her stage kendi dosyalarını yazar → `SAVED k` → hepsi gelince koordinatör `manifest.json`'u **en son** yazar. Manifest yoksa o checkpoint geçersizdir.
+- **Biçim (blok bazlı):**
+  ```
+  checkpoints/<run_id>/step_000050/
+    manifest.json                  # adım, plan, blok listesi, dosya özetleri, veri konumu
+    block_0003.safetensors         # blok ağırlıkları
+    block_0003.optim.safetensors   # optimizer durumu, parametre ADINA göre (indeksine göre değil)
+    stage_1.rng.pt                 # RNG durumları (torch.load weights_only=True ile)
+  ```
+- **Blok bazlı olmasının nedeni:** Farklı bir bölme planıyla (ör. bir makine eksikse 2 makineye) yeniden yüklenebilir. RNG durumları stage bazlı olduğundan farklı planla devamda yeniden seed'lenir; "kesintisiz eğitimle eşdeğer devam" garantisi yalnızca **aynı planla** devam için geçerlidir.
+- **Konum (v1):** Her worker kendi diskine yazar. Aynı makinelerde (veya ortak klasörde, ör. Docker volume) devam doğrudan çalışır; farklı makinelere taşımak elle kopyalama gerektirir (belgelenir). LoRA'da kaydedilecek veri küçük olduğundan merkezileştirme Alt proje 2'de değerlendirilir.
+
+### 4.10 Ölçüm ve kayıt (`metrics`)
+
+- **Olay kaydı:** Her işlem için `{step, mb, kind: F|B|send|recv|optim|wait, stage, t_start, t_end, bytes}`. GPU işlemleri CUDA event'leriyle zamanlanır; CPU'da monotonik saat.
+- **Saat hizalama:** Kayıttaki saat farkı tahmini ile tüm olaylar koordinatörün saatine çevrilir.
+- **Modlar:** `fast` (yalnızca adım metrikleri) ve `trace` (tüm olaylar; biraz yavaşlatır).
+- **Toplama:** Worker'lar olayları belirli aralıklarla toplu halde kontrol katmanı üzerinden koordinatöre gönderir.
+- **Sonuç klasörü:**
+  ```
+  runs/<run_id>/
+    config.toml       # kullanılan yapılandırmanın kopyası
+    plan.json         # bölme planı
+    hardware.json     # worker donanımları, sürümler, git commit
+    metrics.jsonl     # adım başına: kayıp, adım süresi, token/sn, ölçülen boşta kalma oranı,
+                      #   stage başına hesaplama/bekleme/iletişim süresi, en yüksek bellek, aktarılan bayt
+    events/stage_<i>.jsonl
+    trace.json        # Chrome Trace formatı → Perfetto'da açılır
+  ```
+
+### 4.11 Eşdeğerlik aracı (`verify`)
+
+İki düzeyli garanti:
+
+1. **Pipeline ≡ blokların sıralı zinciri** (bu alt proje): motorun eşdeğerlik testleri bunu garanti eder.
+2. **Blokların sıralı zinciri ≡ orijinal model** (K1, Alt proje 3): ajanın ürettiği adaptör için tek süreçte kontrol edilir.
+
+Bu alt projede genel bir karşılaştırma yardımcısı yazılır:
+
+```python
+def compare_training(reference: Callable[[], TrainResult],
+                     candidate: Callable[[], TrainResult],
+                     steps: int, rtol: float | None = None, atol: float | None = None) -> Report
+```
+
+`TrainResult`: adım kayıpları, ilk adımdaki tüm gradyanlar (parametre adına göre) ve son ağırlıklar. `Report`: geçti/kaldı ve en büyük farkların listesi (hangi parametre, ne kadar). Dropout varsa karşılaştırma dropout kapalı yapılır.
+
+### 4.12 Yapılandırma ve CLI
+
+Yapılandırma TOML'dur (Python 3.11+ standart kütüphanesindeki `tomllib`; ek bağımlılık yok):
+
+```toml
+[run]
+name = "tiny-gpt-demo"
+seed = 42
+steps = 200
+output_dir = "runs"
+
+[model]
+spec = "examples.tiny_gpt.model:spec"
+config = { n_layers = 8, d_model = 256, n_heads = 4, vocab = 1024, seq_len = 128 }
+
+[data]
+fn = "examples.tiny_gpt.data:batches"
+
+[training]
+global_batch = 32
+micro_batches = 8
+schedule = "1f1b"            # "gpipe" | "1f1b"
+optimizer = "adamw"          # "adamw" | "sgd"
+lr = 3e-4
+max_grad_norm = 1.0          # opsiyonel
+
+[partition]
+strategy = "equal_params"    # "equal_params" | "manual"
+# boundaries = [0, 4, 7, 10]                        # manual için
+# worker_order = ["lab-pc-1", "lab-pc-2", "lab-pc-3"]  # opsiyonel; yoksa kayıt sırası
+
+[cluster]
+coordinator = "192.168.1.10:29500"
+expected_workers = 3
+token_env = "DMODEL_TOKEN"
+
+[checkpoint]
+every_steps = 50
+dir = "checkpoints"
+
+[metrics]
+mode = "fast"                # "fast" | "trace"
+```
+
+Komutlar:
+
+| Komut | İş |
+|---|---|
+| `dmodel coordinator --config run.toml [--resume <checkpoint>]` | Koordinatörü başlatır |
+| `dmodel worker [--name ad] --coordinator host:port --listen host:port --device cpu\|cuda:N` | Bir worker başlatır |
+| `dmodel launch-local --config run.toml --workers 3` | Aynı bilgisayarda koordinatör + N worker'ı ayrı süreçler olarak 127.0.0.1 üzerinde başlatır (gerçek modla aynı kod yolu) |
+
+---
+
+## 5. Bir eğitim adımında veri akışı
+
+1. Koordinatör `STEP k` gönderir.
+2. Stage 0 global batch'i okur, M mikro-batch'e böler.
+3. Her stage kendi zamanlama listesini (`gpipe` / `one_f_one_b`) sırayla uygular:
+   - `F`: girdi al → blokları çalıştır → çıktıyı (+ etiketleri) sonrakine gönder / son stage'de kaybı hesapla.
+   - `B`: gradyanı al → geri yayılım → girdi gradyanını öncekine gönder.
+4. Tüm mikro-batch'ler bitince: bağlı ağırlık gradyanları toplanır → (opsiyonel) global norm kırpma → optimizer adımı.
+5. Stage'ler `DONE k` gönderir; son stage kaybı ekler.
+6. Koordinatör metrikleri yazar; gerekiyorsa checkpoint alır; sonraki adıma geçer.
+
+---
+
+## 6. Hata durumları
+
+İlke: **bir şey bozulursa iş temiz şekilde durur, açık bir hata mesajı verir, son checkpoint'ten devam edilebilir.**
+
+| Durum | Tespit | Tepki |
+|---|---|---|
+| Worker çöktü / makine kapandı | TCP bağlantısı koptu veya 3 kalp atışı kaçtı | Koordinatör herkese `ABORT` gönderir; kim, hangi adımda, neden düştü raporlanır |
+| Stage içinde istisna (exception) | Worker yakalar, traceback'i koordinatöre gönderir | `ABORT`; traceback kullanıcıya gösterilir |
+| Beklenen tensör gelmedi | Posta kutusu zaman aşımı (yapılandırılabilir) | Hata koordinatöre bildirilir → `ABORT` |
+| Koordinatör çöktü | Worker'lar kontrol bağlantısının koptuğunu görür | Worker'lar kendini kapatır |
+| Bellek yetersiz (OOM) | DRY_RUN adımında | Hangi stage'de olduğu + yeniden bölme önerisi ile durur |
+| Yanlış token | El sıkışmada HMAC uyuşmazlığı | Bağlantı reddedilir, logda belirtilir |
+| Sürüm / kod uyuşmazlığı | Kayıt sırasında özet ve sürüm kontrolü | Kayıt reddedilir; farkın ne olduğu söylenir |
+| Komşuya bağlanılamıyor | DEPLOYING sırasında bağlantı hatası | Durur; adres/port ve güvenlik duvarı (firewall) ipucu verir |
+
+Devam: `dmodel coordinator --config run.toml --resume checkpoints/<run_id>/step_000050`.
+
+---
+
+## 7. Proje yapısı
+
+```
+distributed_model/
+├── pyproject.toml                # Python ≥ 3.11; bağımlılıklar: torch, safetensors
+├── src/dmodel/
+│   ├── __init__.py
+│   ├── cli.py
+│   ├── config.py
+│   ├── spec.py                   # ModelSpec, BlockInfo, meta çıkarma, seed'li inşa
+│   ├── partition.py              # PartitionPlan, Partitioner, equal_params, manual
+│   ├── schedule.py               # Action, gpipe, one_f_one_b, simulate
+│   ├── transport/
+│   │   ├── framing.py            # mesaj formatı, tensör (de)serileştirme
+│   │   ├── auth.py               # HMAC el sıkışma
+│   │   ├── mailbox.py
+│   │   ├── tcp.py                # TcpTransport + IO thread
+│   │   └── memory.py             # MemoryTransport (testler)
+│   ├── stage.py                  # StageRuntime
+│   ├── worker.py
+│   ├── coordinator.py
+│   ├── checkpoint.py
+│   ├── metrics.py                # olaylar, saat senkronu, trace dışa aktarımı
+│   └── verify.py                 # compare_training
+├── examples/
+│   └── tiny_gpt/                 # model.py, data.py, run.toml
+├── tests/
+│   ├── unit/
+│   ├── equivalence/
+│   ├── integration/
+│   └── docker/
+├── docker/                       # Dockerfile, docker-compose.yml
+├── docs/superpowers/specs/
+└── .github/workflows/ci.yml
+```
+
+---
+
+## 8. Test stratejisi
+
+Geliştirme TDD ile yapılır (testler önce yazılır). Katmanlar hızlıdan yavaşa:
+
+1. **Birim testleri** (ağ yok, saniyeler):
+   - `schedule`: her `F(mb)` ilgili `B(mb)`'den önce; tüm stage'lerin listeleri birlikte kilitlenmeden simüle edilebilir; GPipe'ın tepe değeri M, 1F1B'nin tepe değeri ≤ S; boşta kalma oranı formülle uyumlu.
+   - `framing`: tüm izinli dtype'lar ve şekiller (0 boyutlu, boş, büyük) için paketle–aç; bozuk başlık, beyaz liste dışı dtype ve aşırı boyut reddedilir.
+   - `partition`: `equal_params` dengesi; `manual` doğrulamaları (boşluk, çakışma, boş stage).
+   - `auth`: doğru/yanlış token.
+   - `mailbox`: zaman aşımı, sıra bağımsızlığı.
+2. **Bellek içi simülasyon:** `MemoryTransport` ile birden fazla `StageRuntime` aynı süreçte, soketsiz ve deterministik.
+3. **Eşdeğerlik testleri** (çekirdeğin kalbi): `examples/tiny_gpt` küçük ayarlarla; stage sayısı {2, 3, 4} × M {1, 2, 4, 8} × {GPipe, 1F1B}; kayıp + gradyanlar + N adım sonraki ağırlıklar tek süreçle karşılaştırılır. Ayrıca: bağlı ağırlık durumu, `max_grad_norm` açık durumu.
+4. **Localhost entegrasyon** (gerçek süreçler, TCP): `launch-local` ile 3 worker; kayıp düşüyor ve eşdeğerlik sağlanıyor. **Hata enjeksiyonu:** adımın ortasında bir worker öldürülür → temiz `ABORT` → checkpoint'ten devam → sonuç kesintisiz çalıştırmayla eşdeğer.
+5. **Docker çoklu makine** (elle / ara sıra): 3 Linux konteyneri; `tc netem` ile yapay gecikme ve bant kısıtı (tez deneyi aracı olarak da kullanılır); Windows (yerel) + Linux konteynerleri karışık çalıştırma.
+6. **CI (GitHub Actions):** 1–4 her commit'te Linux ve Windows üzerinde CPU ile.
+
+| Başarı kriteri (§1) | Doğrulayan test |
+|---|---|
+| 1. Eşdeğerlik | Katman 3 |
+| 2. Çalışma modları | Katman 4, 5 |
+| 3. Hata ve devam | Katman 4 (hata enjeksiyonu) |
+| 4. Ölçüm | Katman 4 (sonuç klasörü ve `trace.json` içeriği kontrol edilir) |
+| 5. CI | Katman 6 |
+
+---
+
+## 9. Riskler ve önlemler
+
+| Risk | Önlem |
+|---|---|
+| Python/asyncio ile büyük tensör aktarımında kopyalama yükü | Erken ölçüm (framing benchmark'ı); `memoryview` ile gereksiz kopyalardan kaçınma; darboğaz görülürse optimizasyon ayrı görev olarak ele alınır |
+| CUDA işlemlerinin deterministik olmaması | Eşdeğerlik testleri CPU fp32'de; GPU testleri toleranslı |
+| Windows asyncio farkları (Proactor döngüsü) | CI'da Windows koşusu; karışık Windows+Linux testi |
+| Saat hizalama hatası trace'i bozar | Saat farkı tahmini + tahmini belirsizliğin `hardware.json`'a yazılması |
+| Kullanıcı modülünün makineler arasında farklı olması | Kod özeti kontrolü (§4.1) |
+
+---
+
+## 10. Alt proje 2 ve 3 için kancalar
+
+| Kanca | Kullanan |
+|---|---|
+| `ModelSpec` arayüzü | Alt proje 2'nin HF adaptörleri (kısmi ağırlık yükleme `build_block` içinde yapılır) |
+| `tied_parameters()` | GPT-2 gibi bağlı ağırlıklı modeller (Alt proje 2) |
+| `Partitioner` arayüzü, `BlockInfo` | K2'nin DP bölücüsü |
+| Olay kaydı + `simulate` | K2'nin profiler'ı ve maliyet modeli; tez grafikleri |
+| `verify.compare_training` | K1'in doğrulayıcısı |
+| `Transport` arayüzü | Tez karşılaştırması için ileride eklenebilecek `torch.distributed` (Gloo) taşıyıcısı |
+| Blok bazlı checkpoint | Farklı planla yeniden yükleme; K2 deneyleri |
+
+---
+
+## 11. Sözlük
+
+| Terim | Anlamı |
+|---|---|
+| Stage | Bir worker'ın sahip olduğu ardışık blok grubu |
+| Mikro-batch | Global batch'in pipeline'da akan küçük parçası |
+| Boşta kalma oranı (bubble) | Stage'lerin bekleyerek geçirdiği zamanın oranı |
+| Senkron pipeline (flush) | Adım sonunda tüm mikro-batch'ler bitmeden güncelleme yapılmaması |
+| Kontrol katmanı | Koordinatör ↔ worker küçük JSON mesajları |
+| Veri katmanı | Worker ↔ worker tensör aktarımı |
+| Checkpoint | Eğitimin devam ettirilebilmesi için alınan kayıt |
