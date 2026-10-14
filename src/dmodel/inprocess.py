@@ -13,8 +13,9 @@ import torch
 
 from .optim import build_optimizer
 from .partition import PartitionPlan, validate_plan
-from .spec import ModelSpec, build_blocks
+from .spec import ModelSpec, block_infos, build_blocks, get_tied_parameters, validate_tied_parameters
 from .stage import StageConfig, StageRuntime
+from .ties import init_tied_values, resolve_ties
 from .transport import MemoryHub
 from .verify import TrainResult, named_block_params, snapshot_grads, snapshot_values
 
@@ -33,7 +34,10 @@ def train_pipeline_inprocess(
     recv_timeout: float = 30.0,
 ) -> TrainResult:
     batches = list(batches)
-    validate_plan(plan, spec.num_blocks())
+    infos = block_infos(spec)
+    validate_plan(plan, len(infos))
+    groups = get_tied_parameters(spec)
+    validate_tied_parameters(groups, infos)
     hub = MemoryHub()
     num_stages = plan.num_stages
     peer_of_stage = {a.stage_id: a.worker_id for a in plan.stages}
@@ -44,6 +48,8 @@ def train_pipeline_inprocess(
     grads_lock = threading.Lock()
     for a in plan.stages:  # build in this thread: block construction uses the global RNG
         blocks = build_blocks(spec, a.block_start, a.block_end, seed=seed, device=device)
+        by_index = {a.block_start + i: b for i, b in enumerate(blocks)}
+        links = resolve_ties(groups, plan, a.stage_id, by_index, peer_of_stage)
         params = named_block_params(blocks, a.block_start)
         param_maps.append(params)
         unique = list({id(p): p for p in params.values()}.values())
@@ -71,6 +77,7 @@ def train_pipeline_inprocess(
                 hub.transport(a.worker_id),
                 build_optimizer(optimizer, unique, lr),
                 device,
+                tie_links=links,
                 on_grads_ready=capture,
             )
         )
@@ -80,6 +87,7 @@ def train_pipeline_inprocess(
 
     def run(rt: StageRuntime) -> None:
         try:
+            init_tied_values(rt.tie_links, rt.transport, rt.cfg.stage_id, recv_timeout)
             for step, batch in enumerate(batches):
                 loss = rt.run_step(step, batch if rt.cfg.is_first else None)
                 if loss is not None:

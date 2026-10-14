@@ -12,6 +12,7 @@ from torch import nn
 from .batching import split_microbatches, to_device
 from .schedule import get_schedule
 from .spec import ModelSpec, forward_chain
+from .ties import TieLink, sync_tied_grads
 from .transport import Message, Transport
 
 
@@ -52,6 +53,7 @@ class StageRuntime:
         optimizer: torch.optim.Optimizer,
         device: torch.device | str = "cpu",
         *,
+        tie_links: list[TieLink] | None = None,
         on_grads_ready: Callable[[int], None] | None = None,
     ) -> None:
         if not cfg.is_first and cfg.prev_peer is None:
@@ -65,6 +67,7 @@ class StageRuntime:
         self.optimizer = optimizer
         self.device = torch.device(device)
         self.on_grads_ready = on_grads_ready
+        self.tie_links = tie_links or []
         self.actions = get_schedule(cfg.schedule)(cfg.num_stages, cfg.stage_id, cfg.num_microbatches)
         self._params = list({id(p): p for b in blocks for p in b.parameters()}.values())
 
@@ -142,6 +145,8 @@ class StageRuntime:
             )
 
     def _finish_step(self, step: int) -> None:
+        if self.tie_links:
+            sync_tied_grads(self.tie_links, self.transport, self.cfg.stage_id, step, self.cfg.recv_timeout)
         if self.on_grads_ready is not None:
             self.on_grads_ready(step)
         self.optimizer.step()
