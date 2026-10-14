@@ -1,3 +1,5 @@
+import time
+
 import pytest
 import torch
 from torch import nn
@@ -70,11 +72,14 @@ def test_failure_in_one_stage_stops_all_stages_with_its_error():
             raise RuntimeError("boom in loss")
 
     spec = Exploding()
+    start = time.monotonic()
     with pytest.raises(RuntimeError, match="boom in loss"):
         train_pipeline_inprocess(
             spec, tiny_data(), plan_for(spec, 3), seed=0, optimizer="sgd", lr=0.1,
             schedule="gpipe", num_microbatches=2, recv_timeout=10,
         )
+    # The other stages must be woken by the failure, not left to run into their own timeout.
+    assert time.monotonic() - start < 5
 
 
 def test_batch_not_divisible_by_microbatches_is_rejected():
