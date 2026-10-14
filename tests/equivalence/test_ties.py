@@ -1,5 +1,6 @@
 import pytest
 import torch
+from torch import nn
 
 from dmodel.inprocess import train_pipeline_inprocess
 from dmodel.partition import ManualPartitioner, WorkerInfo
@@ -39,3 +40,42 @@ def test_resolve_ties_links_only_groups_spanning_stages():
     single = ManualPartitioner([0, 6]).plan(block_infos(spec), [WorkerInfo("a")])
     assert resolve_ties(groups, single, 0, whole, {0: "a"}) == []
     assert whole[0].tok_emb.weight is whole[5].head.weight  # tied locally instead
+
+
+class _WithUnusedAux(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(4, 4)
+        self.aux = nn.Linear(4, 4)  # never used, so never receives a gradient
+
+    def forward(self, x):
+        return self.lin(x)
+
+
+class TiedUnusedSpec:
+    def num_blocks(self):
+        return 2
+
+    def build_block(self, i):
+        return _WithUnusedAux()
+
+    def loss(self, out, labels):
+        return ((out - labels) ** 2).mean()
+
+    def tied_parameters(self):
+        return [[(0, "aux.weight"), (1, "aux.weight")]]
+
+
+def test_tied_parameter_without_any_gradient_keeps_grad_none():
+    # No copy gets a gradient (think of a frozen tied embedding under LoRA): the reference keeps
+    # grad=None, so the pipeline must not invent a zero gradient that AdamW would step on.
+    spec = TiedUnusedSpec()
+    plan = ManualPartitioner([0, 1, 2]).plan(block_infos(spec), [WorkerInfo("a"), WorkerInfo("b")])
+    g = torch.Generator().manual_seed(0)
+    batches = [(torch.randn(8, 4, generator=g), torch.randn(8, 4, generator=g)) for _ in range(3)]
+    common = dict(seed=2, optimizer="adamw", lr=1e-2, num_microbatches=2)
+    ref = train_reference(spec, batches, **common)
+    pipe = train_pipeline_inprocess(spec, batches, plan, schedule="1f1b", **common)
+    report = compare_training(ref, pipe)
+    assert report.passed, str(report)
+    assert pipe.first_step_grads["0.aux.weight"] is None

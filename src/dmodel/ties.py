@@ -87,21 +87,24 @@ def init_tied_values(links: list[TieLink], transport: Transport, stage_id: int, 
 
 def sync_tied_grads(links: list[TieLink], transport: Transport, stage_id: int, step: int, timeout: float) -> None:
     """Replace each copy's gradient by the sum over all copies, added in stage order, so every
-    copy receives the identical gradient and stays identical after the optimizer step."""
-    local = {}
+    copy receives the identical gradient and stays identical after the optimizer step.
+
+    A copy without a gradient sends an empty message and adds nothing; if no copy has one, the
+    gradient stays None, as it would for the single shared parameter in one process."""
+    local: dict[int, torch.Tensor | None] = {}
     for link in links:
-        grad = link.param.grad if link.param.grad is not None else torch.zeros_like(link.param)
-        local[link.group] = grad.detach()
+        grad = link.param.grad.detach() if link.param.grad is not None else None
+        local[link.group] = grad
         for _, peer in sorted(link.peers.items()):
-            transport.send(
-                peer, Message({"key": ["tie_grad", step, link.group, stage_id]}, tensors=[local[link.group]])
-            )
+            tensors = [grad] if grad is not None else []
+            transport.send(peer, Message({"key": ["tie_grad", step, link.group, stage_id]}, tensors=tensors))
     for link in links:
         parts = {stage_id: local[link.group]}
         for s in link.peers:
             msg = transport.mailbox.get(("tie_grad", step, link.group, s), timeout)
-            parts[s] = msg.tensors[0].to(link.param.device)
-        total = torch.zeros_like(link.param)
+            parts[s] = msg.tensors[0].to(link.param.device) if msg.tensors else None
+        total = None
         for s in sorted(parts):
-            total += parts[s]
+            if parts[s] is not None:
+                total = parts[s].clone() if total is None else total + parts[s]
         link.param.grad = total

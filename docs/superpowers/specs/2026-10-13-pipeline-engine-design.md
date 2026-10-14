@@ -181,7 +181,7 @@ Tek süreçli referans eğitim de **aynı yardımcı fonksiyonla** (blok başın
 
 **Bağlı ağırlıklar:** `tied_parameters()` örn. `[[(0, "tok_emb.weight"), (9, "head.weight")]]` döndürür.
 - Grup üyeleri aynı stage'deyse: parametreler aynı `nn.Parameter` nesnesine bağlanır.
-- Farklı stage'lerdeyse: (1) başlangıçta en küçük blok indeksine sahip stage değeri diğerlerine gönderir; (2) her adımda optimizer adımından önce ilgili stage'ler gradyanlarını veri katmanı üzerinden karşılıklı gönderip toplar. Böylece kopyalar her zaman eşit kalır.
+- Farklı stage'lerdeyse: (1) başlangıçta en küçük blok indeksine sahip stage değeri diğerlerine gönderir; (2) her adımda optimizer adımından önce ilgili stage'ler gradyanlarını veri katmanı üzerinden karşılıklı gönderip stage sırasıyla toplar. Gradyanı olmayan kopya boş mesaj gönderir ve toplama katılmaz; hiçbir kopyada gradyan yoksa gradyan `None` kalır (tek süreçteki ortak parametreyle aynı; ör. LoRA'da dondurulmuş bağlı embedding'e sahte sıfır gradyan verilmez). Böylece kopyalar her zaman eşit kalır.
 
 **Kod dağıtımı:** Model kodu ağdan gönderilmez. Kullanıcının modül dosyası her makinede bulunmalıdır (ör. aynı repo klonlanır). Kayıt sırasında modül dosyasının SHA-256 özeti, `dmodel`, `torch` ve Python (major.minor) sürümleri karşılaştırılır; uyuşmazlık kaydı reddeder.
 
