@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dmodel"
+version = "0.1.0"
+description = "Pipeline-parallel training across a few ordinary machines on a LAN"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["torch>=2.3", "numpy>=1.26"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-timeout>=2.3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+timeout = 120
+addopts = "-ra"
