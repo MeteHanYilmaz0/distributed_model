@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +15,8 @@ from .schedule import get_schedule
 from .spec import ModelSpec, forward_chain
 from .ties import TieLink, sync_tied_grads
 from .transport import Message, Transport
+
+GradNormReducer = Callable[[int, float], float]  # (step, local sum of squares) -> global sum
 
 
 @dataclass(frozen=True)
@@ -54,12 +57,16 @@ class StageRuntime:
         device: torch.device | str = "cpu",
         *,
         tie_links: list[TieLink] | None = None,
+        max_grad_norm: float | None = None,
+        grad_norm_reducer: GradNormReducer | None = None,
         on_grads_ready: Callable[[int], None] | None = None,
     ) -> None:
         if not cfg.is_first and cfg.prev_peer is None:
             raise ValueError("a non-first stage needs prev_peer")
         if not cfg.is_last and cfg.next_peer is None:
             raise ValueError("a non-last stage needs next_peer")
+        if max_grad_norm is not None and grad_norm_reducer is None:
+            raise ValueError("max_grad_norm needs a grad_norm_reducer")
         self.cfg = cfg
         self.blocks = blocks
         self.spec = spec
@@ -68,8 +75,13 @@ class StageRuntime:
         self.device = torch.device(device)
         self.on_grads_ready = on_grads_ready
         self.tie_links = tie_links or []
+        self.max_grad_norm = max_grad_norm
+        self.grad_norm_reducer = grad_norm_reducer
         self.actions = get_schedule(cfg.schedule)(cfg.num_stages, cfg.stage_id, cfg.num_microbatches)
         self._params = list({id(p): p for b in blocks for p in b.parameters()}.values())
+        # Tied copies on non-owner stages are left out of the norm so each tied parameter counts once.
+        not_owned = {id(link.param) for link in self.tie_links if link.owner_stage != cfg.stage_id}
+        self._norm_params = [p for p in self._params if id(p) not in not_owned]
 
     def run_step(self, step: int, batch: tuple[Any, torch.Tensor] | None = None) -> float | None:
         """Run one synchronous training step. Stage 0 must receive the global batch.
@@ -149,5 +161,16 @@ class StageRuntime:
             sync_tied_grads(self.tie_links, self.transport, self.cfg.stage_id, step, self.cfg.recv_timeout)
         if self.on_grads_ready is not None:
             self.on_grads_ready(step)
+        if self.max_grad_norm is not None:
+            self._clip_grads(step)
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
+
+    def _clip_grads(self, step: int) -> None:
+        local = math.fsum(float(p.grad.detach().double().pow(2).sum()) for p in self._norm_params if p.grad is not None)
+        total_norm = math.sqrt(self.grad_norm_reducer(step, local))
+        coef = min(1.0, self.max_grad_norm / (total_norm + 1e-6))  # same formula as clip_grad_norm_
+        if coef < 1.0:
+            for p in self._params:
+                if p.grad is not None:
+                    p.grad.mul_(coef)

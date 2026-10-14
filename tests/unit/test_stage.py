@@ -35,3 +35,13 @@ def test_stage_config_validation():
     rt = StageRuntime(StageConfig(0, 1, 1, "gpipe", None, None), blocks, spec, hub.transport("d"), _opt(blocks))
     with pytest.raises(ValueError, match="needs the batch"):
         rt.run_step(0, None)
+
+
+def test_max_grad_norm_requires_a_reducer():
+    spec = TupleSpec()
+    blocks = build_blocks(spec, 0, 4, seed=0)
+    hub = MemoryHub()
+    with pytest.raises(ValueError, match="reducer"):
+        StageRuntime(
+            StageConfig(0, 1, 1, "gpipe", None, None), blocks, spec, hub.transport("a"), _opt(blocks), max_grad_norm=1.0
+        )
