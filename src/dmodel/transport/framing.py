@@ -20,6 +20,8 @@ VERSION = 1
 PREFIX = struct.Struct("<4sBBIQ")
 MAX_HEADER_BYTES = 1024 * 1024
 DEFAULT_MAX_PAYLOAD_BYTES = 2 * 1024**3
+MAX_RANK = 64
+MAX_SHAPE_SPAN = 2**62  # product of max(dim, 1): keeps torch's size and stride arithmetic in int64
 
 ALLOWED_DTYPES: dict[str, torch.dtype] = {
     "float64": torch.float64,
@@ -122,13 +124,20 @@ def _parse_meta(meta: Any) -> tuple[torch.dtype, list[int], int]:
     if dtype is None:
         raise FramingError(f"dtype {meta.get('dtype')!r} is not allowed")
     shape = meta.get("shape")
-    if not isinstance(shape, list) or not all(isinstance(d, int) and d >= 0 for d in shape):
+    # type(d) is int: JSON true/false would pass isinstance(d, int) as a bool.
+    if not isinstance(shape, list) or not all(type(d) is int and d >= 0 for d in shape):
         raise FramingError("shape must be a list of non-negative integers")
+    if len(shape) > MAX_RANK:
+        raise FramingError(f"tensor rank {len(shape)} exceeds {MAX_RANK}")
     numel = 1
+    span = 1
     for d in shape:
         numel *= d
+        span *= max(d, 1)
+        if span > MAX_SHAPE_SPAN:
+            raise FramingError("shape too large")
     nbytes = numel * torch.empty((), dtype=dtype).element_size()
-    if meta.get("nbytes") != nbytes:
+    if type(meta.get("nbytes")) is not int or meta["nbytes"] != nbytes:
         raise FramingError("nbytes does not match dtype and shape")
     return dtype, shape, nbytes
 
@@ -136,7 +145,8 @@ def _parse_meta(meta: Any) -> tuple[torch.dtype, list[int], int]:
 def decode_body(msg_type: MsgType, header_bytes: bytes, payload: bytes | bytearray | memoryview) -> Message:
     try:
         header = json.loads(bytes(header_bytes).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+    # ValueError covers JSONDecodeError and over-long integers; RecursionError covers deep nesting.
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
         raise FramingError(f"header is not valid JSON: {e}") from None
     if not isinstance(header, dict):
         raise FramingError("header must be a JSON object")

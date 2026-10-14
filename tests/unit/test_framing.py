@@ -119,3 +119,27 @@ def test_encode_rejects_reserved_keys_and_unsupported_dtypes():
 
 def test_prefix_is_18_bytes():
     assert PREFIX.size == 18
+
+
+def _meta_msg(meta: bytes, payload: bytes = b"") -> bytes:
+    return _raw(b'{"tensors":[' + meta + b"]}", payload)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _meta_msg(b'{"dtype":"float32","shape":[0,9223372036854775808],"nbytes":0}'),
+        _meta_msg(b'{"dtype":"float32","shape":[0,4611686018427387904,4611686018427387904],"nbytes":0}'),
+        _meta_msg(b'{"dtype":"float32","shape":[true,2],"nbytes":8}', b"\x00" * 8),
+        _meta_msg(b'{"dtype":"bool","shape":[],"nbytes":true}', b"\x00"),
+        _meta_msg(b'{"dtype":"float32","shape":[' + b",".join([b"0"] * 100_000) + b'],"nbytes":0}'),
+        _raw(b"[" * 100_000 + b"]" * 100_000, mtype=MsgType.CONTROL),
+        _raw(b'{"n":' + b"1" * 5000 + b"}", mtype=MsgType.CONTROL),
+    ],
+    ids=["dim-2^63", "stride-overflow", "bool-dim", "bool-nbytes", "rank-100000", "deep-nesting", "huge-int"],
+)
+def test_hostile_input_raises_only_framing_error(data):
+    # Phase B decodes bytes straight from the network: anything malformed must surface as
+    # FramingError, the one exception a connection handler catches to drop the peer.
+    with pytest.raises(FramingError):
+        decode(data)
