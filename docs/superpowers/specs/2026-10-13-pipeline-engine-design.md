@@ -296,7 +296,7 @@ Durum: sahip olunan bloklar (`nn.Sequential`), optimizer, isteğe bağlı LR sch
 
 **`B(mb)`:**
 1. Son stage ise `loss.backward()`; değilse `grad = mailbox.get(("grad", step, mb))` ve `torch.autograd.backward(out, grad)`.
-2. İlk stage değilse girdinin gradyanları `send(prev, ("grad", step, mb), …)`. Alıcı, gelen kayan noktalı tensörlerin hepsini `requires_grad` yapar; geri geçişte yalnızca **gerçekten gradyan almış** olanların gradyanı gönderilir ve başlıktaki `"indices"` listesi hangileri olduğunu söyler. Böylece kaybı etkilemeyen bir çıktının parametreleri, tek süreçli eğitimdeki gibi `grad = None` kalır (sıfır gradyan göndermek AdamW'de farklı davranışa yol açardı).
+2. İlk stage değilse girdinin gradyanları `send(prev, ("grad", step, mb), …)`. Gönderen, `act` başlığında her çıktı için `"requires_grad"` bayrağını yollar (çıktının autograd geçmişi var mı); alıcı **yalnızca işaretli** tensörleri `requires_grad` yapar ve bloklara bunların bir **kopyasını** verir (blok başındaki `ReLU(inplace=True)` gibi yerinde işlemler, gradyan isteyen bir yaprak tensör üzerinde hata verirdi). Böylece kayan noktalı sabitler (ör. float attention maskesi) için ne geri hesaplama ne trafik oluşur. Geri geçişte yalnızca **gerçekten gradyan almış** olanların gradyanı gönderilir ve başlıktaki `"indices"` listesi hangileri olduğunu söyler. Böylece kaybı etkilemeyen bir çıktının parametreleri, tek süreçli eğitimdeki gibi `grad = None` kalır (sıfır gradyan göndermek AdamW'de farklı davranışa yol açardı).
 3. Saklanan tensörler serbest bırakılır.
 
 **Adım sonu:**

@@ -112,9 +112,17 @@ class StageRuntime:
             grad_inputs: list[torch.Tensor] = []
         else:
             msg = self.transport.mailbox.get(("act", step, mb), cfg.recv_timeout)
-            tensors = [t.to(self.device) for t in msg.tensors]
-            grad_inputs = [t.requires_grad_() for t in tensors if t.is_floating_point()]
-            x = tuple(tensors) if msg.header["is_tuple"] else tensors[0]
+            grad_inputs = []
+            feed = []
+            for t, needs_grad in zip(msg.tensors, msg.header["requires_grad"]):
+                t = t.to(self.device)
+                if needs_grad:
+                    grad_inputs.append(t.requires_grad_())
+                    # Blocks get a copy: an in-place op (e.g. ReLU(inplace=True)) on a leaf that
+                    # requires grad is an error, but works on the received activation in the reference.
+                    t = t.clone()
+                feed.append(t)
+            x = tuple(feed) if msg.header["is_tuple"] else feed[0]
             labels = msg.aux[0]
         out = forward_chain(self.blocks, x)
         if cfg.is_last:
@@ -125,12 +133,18 @@ class StageRuntime:
         self.transport.send(
             cfg.next_peer,
             Message(
-                {"key": ["act", step, mb], "is_tuple": isinstance(out, tuple)},
+                {
+                    "key": ["act", step, mb],
+                    "is_tuple": isinstance(out, tuple),
+                    # Only outputs that carry autograd history need a gradient back; constants
+                    # (e.g. a float attention mask) must not cost backward compute or traffic.
+                    "requires_grad": [o.requires_grad for o in outs],
+                },
                 tensors=[o.detach() for o in outs],
                 aux=[labels],
             ),
         )
-        saved[mb] = (grad_inputs, [o for o in outs if o.is_floating_point()])
+        saved[mb] = (grad_inputs, [o for o in outs if o.requires_grad])
         return None
 
     def _backward(self, step: int, mb: int, saved: dict) -> None:
@@ -140,11 +154,7 @@ class StageRuntime:
             payload.backward()
         else:
             msg = self.transport.mailbox.get(("grad", step, mb), cfg.recv_timeout)
-            pairs = [
-                (payload[i], g.to(self.device))
-                for i, g in zip(msg.header["indices"], msg.tensors)
-                if payload[i].requires_grad
-            ]
+            pairs = [(payload[i], g.to(self.device)) for i, g in zip(msg.header["indices"], msg.tensors)]
             if pairs:
                 torch.autograd.backward([o for o, _ in pairs], [g for _, g in pairs])
         if not cfg.is_first:

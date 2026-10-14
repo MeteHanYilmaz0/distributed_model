@@ -1,4 +1,6 @@
 import pytest
+import torch
+from torch import nn
 
 from dmodel.inprocess import train_pipeline_inprocess
 from dmodel.partition import ManualPartitioner, WorkerInfo
@@ -92,3 +94,83 @@ def test_zero_steps_returns_initial_weights_and_no_losses():
     ref = train_reference(spec, [], **common)
     assert pipe.losses == [] and pipe.first_step_grads == {}
     assert compare_training(ref, pipe, rtol=0.0, atol=0.0).passed
+
+
+class _ReluFirst(nn.Module):
+    def __init__(self, d_in, d_out):
+        super().__init__()
+        self.act = nn.ReLU(inplace=True)
+        self.lin = nn.Linear(d_in, d_out)
+
+    def forward(self, x):
+        return self.lin(self.act(x))
+
+
+class InplaceAtCutSpec:
+    """Blocks 1 and 2 start with ReLU(inplace=True): a cut before them hands the in-place op
+    the activation a stage received."""
+
+    def num_blocks(self):
+        return 3
+
+    def build_block(self, i):
+        return nn.Linear(4, 8) if i == 0 else _ReluFirst(8, 8) if i == 1 else _ReluFirst(8, 4)
+
+    def loss(self, out, labels):
+        return ((out - labels) ** 2).mean()
+
+
+class _MakeMask(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(4, 8)
+
+    def forward(self, x):
+        return self.lin(x), (x[:, :1] > 0).float()  # float mask, needs no gradient
+
+
+class _UseMask(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(8, 4)
+
+    def forward(self, h, mask):
+        mask.masked_fill_(mask == 0, -1.0)  # HF-style in-place edit of a received constant
+        return self.lin(h) * mask
+
+
+class FloatMaskSpec:
+    def num_blocks(self):
+        return 2
+
+    def build_block(self, i):
+        return _MakeMask() if i == 0 else _UseMask()
+
+    def loss(self, out, labels):
+        return ((out - labels) ** 2).mean()
+
+
+def _regression_batches(steps):
+    g = torch.Generator().manual_seed(0)
+    return [(torch.randn(8, 4, generator=g), torch.randn(8, 4, generator=g)) for _ in range(steps)]
+
+
+@pytest.mark.parametrize("boundaries", [[0, 1, 3], [0, 2, 3]])
+def test_inplace_op_on_a_received_activation_matches_reference(boundaries):
+    spec = InplaceAtCutSpec()
+    plan = ManualPartitioner(boundaries).plan(block_infos(spec), [WorkerInfo("a"), WorkerInfo("b")])
+    common = dict(seed=6, optimizer="adamw", lr=1e-2, num_microbatches=2)
+    ref = train_reference(spec, _regression_batches(3), **common)
+    pipe = train_pipeline_inprocess(spec, _regression_batches(3), plan, schedule="1f1b", **common)
+    report = compare_training(ref, pipe, rtol=0.0, atol=0.0)
+    assert report.passed, str(report)
+
+
+def test_inplace_edit_of_a_received_float_constant_matches_reference():
+    spec = FloatMaskSpec()
+    plan = ManualPartitioner([0, 1, 2]).plan(block_infos(spec), [WorkerInfo("a"), WorkerInfo("b")])
+    common = dict(seed=8, optimizer="adamw", lr=1e-2, num_microbatches=2)
+    ref = train_reference(spec, _regression_batches(3), **common)
+    pipe = train_pipeline_inprocess(spec, _regression_batches(3), plan, schedule="gpipe", **common)
+    report = compare_training(ref, pipe, rtol=0.0, atol=0.0)
+    assert report.passed, str(report)
