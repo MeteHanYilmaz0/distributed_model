@@ -58,7 +58,7 @@ Sıra: 1 → 2 → (3'teki K1 ve K2 paralel). Alt proje 1, 2 ve 3'ün ihtiyaç d
 
 **Başarı kriterleri** (her biri bir testle doğrulanır, bkz. §8):
 
-1. **Eşdeğerlik:** Aynı model, aynı seed ve aynı global batch ile pipeline eğitimi (2–4 stage, M = 1–8, GPipe ve 1F1B) tek süreçli eğitimle CPU fp32'de aynı sonucu verir: kayıp, tüm gradyanlar ve N adım sonraki ağırlıklar tolerans içinde eşittir (`torch.testing.assert_close` varsayılan fp32 toleransları).
+1. **Eşdeğerlik:** Aynı model, aynı seed ve aynı global batch ile pipeline eğitimi (2–4 stage, M = 1–8, GPipe ve 1F1B) tek süreçli eğitimle CPU fp32'de aynı sonucu verir: kayıp, tüm gradyanlar ve N adım sonraki ağırlıklar, aynı mikro-batch'lerle biriktiren referansla **bit bit** eşittir; biriktiren referans da tam batch eğitimiyle `torch.testing.assert_close` varsayılan fp32 toleransları içinde eşittir (SGD ile; ayrıntı §4.11).
 2. **Çalışma modları:** `launch-local` ile tek bilgisayarda 3 süreçte, Docker Compose ile 3 Linux konteynerinde ve Windows + Linux karışık ortamda eğitim tamamlanır.
 3. **Hata ve devam:** Bir worker adımın ortasında öldürüldüğünde iş temiz şekilde durur; son checkpoint'ten devam edilen eğitimin sonucu kesintisiz eğitimle eşdeğerdir.
 4. **Ölçüm:** Her çalıştırma bir sonuç klasörü üretir (adım başına metrikler + Perfetto'da açılabilen zaman çizelgesi).
@@ -225,10 +225,10 @@ class Partitioner(Protocol):
 - **Tensör mesajları:** JSON başlık örneği:
   ```json
   {"kind": "act", "step": 12, "mb": 3,
-   "tensors": [{"dtype": "float32", "shape": [4, 128, 256], "nbytes": 524288, "requires_grad": true}],
+   "tensors": [{"dtype": "float32", "shape": [4, 128, 256], "nbytes": 524288}],
    "aux":     [{"dtype": "int64",   "shape": [4, 128],      "nbytes": 4096}]}
   ```
-  Yük, tensörlerin ardışık (contiguous) CPU baytlarının birleşimidir. `aux` alanı etiketler gibi bloklara girmeyen yolcu tensörler içindir.
+  Yük, tensörlerin ardışık (contiguous) CPU baytlarının birleşimidir. `aux` alanı etiketler gibi bloklara girmeyen yolcu tensörler içindir. Her yönlendirilen mesaj posta kutusu anahtarını başlıkta `"key"` listesi olarak taşır (ör. `["act", 12, 3]`).
 - **Çözme:** `torch.frombuffer(...).reshape(shape)`; izin verilen `dtype` beyaz listesi dışındaki her şey reddedilir. Bayt sırası little-endian; el sıkışmada kontrol edilir.
 - **Sınırlar:** Yapılandırılabilir azami mesaj boyutu (varsayılan 2 GiB) — bozuk/kötü niyetli başlıklara karşı.
 
@@ -296,7 +296,7 @@ Durum: sahip olunan bloklar (`nn.Sequential`), optimizer, isteğe bağlı LR sch
 
 **`B(mb)`:**
 1. Son stage ise `loss.backward()`; değilse `grad = mailbox.get(("grad", step, mb))` ve `torch.autograd.backward(out, grad)`.
-2. İlk stage değilse girdinin gradyanları `send(prev, ("grad", step, mb), girdi.grad)`. Yalnızca başlıkta `requires_grad: true` işaretli tensörler için gradyan gönderilir; bunlardan biri kullanılmadığı için `None` kaldıysa aynı şekilde sıfır tensör gönderilir.
+2. İlk stage değilse girdinin gradyanları `send(prev, ("grad", step, mb), …)`. Alıcı, gelen kayan noktalı tensörlerin hepsini `requires_grad` yapar; geri geçişte yalnızca **gerçekten gradyan almış** olanların gradyanı gönderilir ve başlıktaki `"indices"` listesi hangileri olduğunu söyler. Böylece kaybı etkilemeyen bir çıktının parametreleri, tek süreçli eğitimdeki gibi `grad = None` kalır (sıfır gradyan göndermek AdamW'de farklı davranışa yol açardı).
 3. Saklanan tensörler serbest bırakılır.
 
 **Adım sonu:**
@@ -381,15 +381,21 @@ dmodel worker --name lab-pc-1 --coordinator 192.168.1.10:29500 --listen 0.0.0.0:
 1. **Pipeline ≡ blokların sıralı zinciri** (bu alt proje): motorun eşdeğerlik testleri bunu garanti eder.
 2. **Blokların sıralı zinciri ≡ orijinal model** (K1, Alt proje 3): ajanın ürettiği adaptör için tek süreçte kontrol edilir.
 
-Bu alt projede genel bir karşılaştırma yardımcısı yazılır:
+Bu alt projede tek süreçli referans eğitim ve genel bir karşılaştırma yardımcısı yazılır:
 
 ```python
-def compare_training(reference: Callable[[], TrainResult],
-                     candidate: Callable[[], TrainResult],
-                     steps: int, rtol: float | None = None, atol: float | None = None) -> Report
+def train_reference(spec, batches, *, seed, optimizer, lr,
+                    num_microbatches=1, max_grad_norm=None, device="cpu") -> TrainResult
+def compare_training(reference: TrainResult, candidate: TrainResult,
+                     *, rtol: float | None = None, atol: float | None = None) -> Report
 ```
 
-`TrainResult`: adım kayıpları, ilk adımdaki tüm gradyanlar (parametre adına göre) ve son ağırlıklar. `Report`: geçti/kaldı ve en büyük farkların listesi (hangi parametre, ne kadar). Dropout varsa karşılaştırma dropout kapalı yapılır.
+`TrainResult`: adım kayıpları, ilk adımdaki tüm gradyanlar (`"<blok>.<parametre adı>"` anahtarıyla) ve son ağırlıklar. `Report`: geçti/kaldı ve farklı çıkan her kaydın listesi. Dropout varsa karşılaştırma dropout kapalı yapılır.
+
+**Karşılaştırmanın iki adımı (planlama sırasında yapılan ölçümle netleşti):**
+- **Pipeline ≡ aynı mikro-batch'lerle gradyan biriktiren referans:** Aynı işlemler aynı sırayla yapıldığı için CPU'da **bit bit eşit** (`rtol = atol = 0`).
+- **Biriktiren referans ≡ tam batch referansı:** Yalnızca toplama sırası değişir; SGD ile varsayılan toleranslar içinde. AdamW bu testte kullanılmaz: matematiksel olarak sıfır olan gradyanlardaki ~1e-9'luk gürültüyü (ör. attention'ın key bias'ı) büyütür ve ~5e-5'lik farklar üretir. Bu bir hata değil, Adam'ın doğası.
+- Global norm kırpma, normu `clip_grad_norm_`'dan farklı sırayla topladığından bit bit değil toleransla karşılaştırılır.
 
 ### 4.12 Yapılandırma ve CLI
 
@@ -481,7 +487,7 @@ Devam: `dmodel coordinator --config run.toml --resume checkpoints/<run_id>/step_
 
 ```
 distributed_model/
-├── pyproject.toml                # Python ≥ 3.11; bağımlılıklar: torch, safetensors
+├── pyproject.toml                # Python ≥ 3.11; bağımlılıklar: torch, numpy (tensör baytlarına kopyasız erişim), safetensors (checkpoint aşamasında)
 ├── src/dmodel/
 │   ├── __init__.py
 │   ├── cli.py
@@ -489,7 +495,12 @@ distributed_model/
 │   ├── spec.py                   # ModelSpec, BlockInfo, meta çıkarma, seed'li inşa
 │   ├── partition.py              # PartitionPlan, Partitioner, equal_params, manual
 │   ├── schedule.py               # Action, gpipe, one_f_one_b, simulate
+│   ├── batching.py               # mikro-batch bölme
+│   ├── optim.py                  # optimizer kurulumu (stage'ler ve referans ortak)
+│   ├── ties.py                   # bağlı ağırlıklar
+│   ├── inprocess.py              # tüm pipeline'ı tek süreçte, stage başına bir thread ile çalıştırma
 │   ├── transport/
+│   │   ├── base.py               # Transport arayüzü
 │   │   ├── framing.py            # mesaj formatı, tensör (de)serileştirme
 │   │   ├── auth.py               # HMAC el sıkışma
 │   │   ├── mailbox.py
@@ -526,7 +537,7 @@ Geliştirme TDD ile yapılır (testler önce yazılır). Katmanlar hızlıdan ya
    - `auth`: doğru/yanlış token.
    - `mailbox`: zaman aşımı, sıra bağımsızlığı.
 2. **Bellek içi simülasyon:** `MemoryTransport` ile birden fazla `StageRuntime` aynı süreçte, soketsiz ve deterministik.
-3. **Eşdeğerlik testleri** (çekirdeğin kalbi): `examples/tiny_gpt` küçük ayarlarla; stage sayısı {2, 3, 4} × M {1, 2, 4, 8} × {GPipe, 1F1B}; kayıp + gradyanlar + N adım sonraki ağırlıklar tek süreçle karşılaştırılır. Ayrıca: bağlı ağırlık durumu, `max_grad_norm` açık durumu.
+3. **Eşdeğerlik testleri** (çekirdeğin kalbi): `examples/tiny_gpt` küçük ayarlarla; stage sayısı {2, 3, 4} × M {1, 2, 4, 8} × {GPipe, 1F1B}; kayıp + gradyanlar + N adım sonraki ağırlıklar, aynı mikro-batch'lerle biriktiren tek süreçli referansla **bit bit** karşılaştırılır; biriktiren referans da tam batch referansıyla SGD ve toleransla karşılaştırılır (§4.11). Ayrıca: bağlı ağırlık durumu, `max_grad_norm` açık durumu, tuple çıktılar ve tamsayı yolcu tensörler, kullanılmayan çıktılar.
 4. **Localhost entegrasyon** (gerçek süreçler, TCP): `launch-local` ile 3 worker; kayıp düşüyor ve eşdeğerlik sağlanıyor. **Hata enjeksiyonu:** adımın ortasında bir worker öldürülür → temiz `ABORT` → checkpoint'ten devam → sonuç kesintisiz çalıştırmayla eşdeğer.
 5. **Docker çoklu makine** (elle / ara sıra): 3 Linux konteyneri; `tc netem` ile yapay gecikme ve bant kısıtı (tez deneyi aracı olarak da kullanılır); Windows (yerel) + Linux konteynerleri karışık çalıştırma.
 6. **CI (GitHub Actions):** 1–4 her commit'te Linux ve Windows üzerinde CPU ile.
