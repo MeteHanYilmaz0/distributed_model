@@ -45,15 +45,18 @@ def test_registration_rules():
         logs = []
         coordinator = Coordinator(_cfg(expected=2), b"tok", host="127.0.0.1", port=0, log=logs.append)
         port = await coordinator.start()
+        connected = []  # keep registered connections open, as live workers would
         with pytest.raises(AuthError):
             await _register(port, b"wrong", "x")
-        ok, _ = await _register(port, b"tok", "a")
+        ok, w = await _register(port, b"tok", "a")
+        connected.append(w)
         assert ok["type"] == "welcome"
         dup, _ = await _register(port, b"tok", "a")
         assert dup["type"] == "reject" and "already registered" in dup["reason"]
         old, _ = await _register(port, b"tok", "b", versions={**runtime_versions(), "torch": "0.0.1"})
         assert old["type"] == "reject" and "incompatible versions" in old["reason"]
-        ok2, _ = await _register(port, b"tok", "b")
+        ok2, w = await _register(port, b"tok", "b")
+        connected.append(w)
         assert ok2["type"] == "welcome"
         full, _ = await _register(port, b"tok", "c")
         assert full["type"] == "reject" and "already has its 2 workers" in full["reason"]
