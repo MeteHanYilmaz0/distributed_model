@@ -110,7 +110,12 @@ class Coordinator:
             pass
         finally:
             if name is not None:
-                await self._events.put((name, None))  # None = disconnected
+                if self._all_registered.is_set():
+                    await self._events.put((name, None))  # None = disconnected
+                else:
+                    # Left while we were still waiting for the others: free its name and its slot.
+                    del self._workers[name]
+                    self._log(f"worker {name} left before the run started")
             writer.close()
 
     def _registration_problem(self, h: dict[str, Any]) -> str | None:

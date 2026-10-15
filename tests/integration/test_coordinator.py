@@ -110,3 +110,23 @@ def test_unreachable_coordinator_gives_up_with_a_clear_error():
     with pytest.raises(ConnectionError, match="cannot reach the coordinator"):
         client.connect("127.0.0.1", _free_port(), timeout=1.5)
     io.stop()
+
+
+def test_a_worker_that_leaves_before_the_run_frees_its_name_and_slot():
+    async def scenario():
+        logs = []
+        coordinator = Coordinator(_cfg(expected=2), b"tok", host="127.0.0.1", port=0, log=logs.append)
+        port = await coordinator.start()
+        first, writer = await _register(port, b"tok", "pc-1")
+        assert first["type"] == "welcome"
+        writer.close()  # e.g. the user pressed Ctrl-C and restarts the worker
+        for _ in range(50):
+            again, _ = await _register(port, b"tok", "pc-1")
+            if again["type"] == "welcome":
+                break
+            await asyncio.sleep(0.05)
+        assert again["type"] == "welcome", again
+        assert any("left before the run started" in line for line in logs)
+        await coordinator.close()
+
+    asyncio.run(scenario())
