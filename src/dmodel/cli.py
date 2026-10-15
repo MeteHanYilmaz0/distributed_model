@@ -14,6 +14,14 @@ from .launch import launch_local
 from .worker import WorkerAborted, WorkerError, WorkerOptions, run_worker
 
 
+def _make_working_directory_importable() -> None:
+    # `python -m dmodel` puts the working directory on sys.path, the installed `dmodel` command
+    # does not; user code such as "mymodel:spec" must import the same way in both.
+    cwd = os.getcwd()
+    if not any(os.path.abspath(p or ".") == cwd for p in sys.path):
+        sys.path.insert(0, cwd)
+
+
 def _token(env_name: str) -> bytes:
     value = os.environ.get(env_name, "")
     if not value:
@@ -70,6 +78,7 @@ def _run_coordinator(cfg: RunConfig, bind: str | None) -> RunResult:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    _make_working_directory_importable()
     try:
         if args.command == "coordinator":
             _summary(_run_coordinator(load_config(args.config), args.bind))
