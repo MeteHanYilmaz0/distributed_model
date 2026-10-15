@@ -1,0 +1,36 @@
+# A coordinator and 3 workers, each in its own Linux container on one Docker network.
+#
+#   export DMODEL_TOKEN=<any shared secret>
+#   docker compose -f docker/docker-compose.yml up --build --abort-on-container-exit --exit-code-from coordinator
+#
+# Metrics land in ./runs on the host.
+
+x-worker: &worker
+  image: dmodel:dev
+  depends_on: [coordinator]
+  environment:
+    DMODEL_TOKEN: ${DMODEL_TOKEN:?set DMODEL_TOKEN to a shared secret}
+
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: dmodel:dev
+    command: ["dmodel", "coordinator", "--config", "examples/tiny_gpt/run.toml", "--bind", "0.0.0.0:29500"]
+    environment:
+      DMODEL_TOKEN: ${DMODEL_TOKEN:?set DMODEL_TOKEN to a shared secret}
+    volumes:
+      - ../runs:/app/runs
+
+  worker-1:
+    <<: *worker
+    command: ["dmodel", "worker", "--coordinator", "coordinator:29500", "--name", "worker-1", "--threads", "2"]
+
+  worker-2:
+    <<: *worker
+    command: ["dmodel", "worker", "--coordinator", "coordinator:29500", "--name", "worker-2", "--threads", "2"]
+
+  worker-3:
+    <<: *worker
+    command: ["dmodel", "worker", "--coordinator", "coordinator:29500", "--name", "worker-3", "--threads", "2"]
