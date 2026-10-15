@@ -13,7 +13,7 @@ from torch import nn
 from .batching import split_microbatches, to_device
 from .schedule import get_schedule
 from .spec import ModelSpec, forward_chain
-from .ties import TieLink, sync_tied_grads
+from .ties import TieLink, init_tied_values, sync_tied_grads
 from .transport import Message, Transport
 
 GradNormReducer = Callable[[int, float], float]  # (step, local sum of squares) -> global sum
@@ -59,6 +59,7 @@ class StageRuntime:
         tie_links: list[TieLink] | None = None,
         max_grad_norm: float | None = None,
         grad_norm_reducer: GradNormReducer | None = None,
+        scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
         on_grads_ready: Callable[[int], None] | None = None,
     ) -> None:
         if not cfg.is_first and cfg.prev_peer is None:
@@ -77,11 +78,17 @@ class StageRuntime:
         self.tie_links = tie_links or []
         self.max_grad_norm = max_grad_norm
         self.grad_norm_reducer = grad_norm_reducer
+        self.scheduler = scheduler
         self.actions = get_schedule(cfg.schedule)(cfg.num_stages, cfg.stage_id, cfg.num_microbatches)
         self._params = list({id(p): p for b in blocks for p in b.parameters()}.values())
         # Tied copies on non-owner stages are left out of the norm so each tied parameter counts once.
         not_owned = {id(link.param) for link in self.tie_links if link.owner_stage != cfg.stage_id}
         self._norm_params = [p for p in self._params if id(p) not in not_owned]
+
+    def setup(self) -> None:
+        """One-time synchronisation before the first step: tied copies take the owner's value.
+        Every stage of the pipeline must call it."""
+        init_tied_values(self.tie_links, self.transport, self.cfg.stage_id, self.cfg.recv_timeout)
 
     def run_step(self, step: int, batch: tuple[Any, torch.Tensor] | None = None) -> float | None:
         """Run one synchronous training step. Stage 0 must receive the global batch.
@@ -174,6 +181,8 @@ class StageRuntime:
         if self.max_grad_norm is not None:
             self._clip_grads(step)
         self.optimizer.step()
+        if self.scheduler is not None:
+            self.scheduler.step()
         self.optimizer.zero_grad(set_to_none=True)
 
     def _clip_grads(self, step: int) -> None:

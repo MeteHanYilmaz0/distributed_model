@@ -12,11 +12,11 @@ from typing import Any
 
 import torch
 
-from .optim import build_optimizer
+from .optim import build_optimizer, build_scheduler
 from .partition import PartitionPlan, validate_plan
 from .spec import ModelSpec, block_infos, build_blocks, get_tied_parameters, validate_tied_parameters
 from .stage import StageConfig, StageRuntime
-from .ties import init_tied_values, resolve_ties
+from .ties import resolve_ties
 from .transport import MemoryHub
 from .verify import TrainResult, named_block_params, snapshot_grads, snapshot_values
 
@@ -56,6 +56,9 @@ def train_pipeline_inprocess(
     schedule: str,
     num_microbatches: int,
     max_grad_norm: float | None = None,
+    weight_decay: float = 0.0,
+    lr_schedule: str = "constant",
+    warmup_steps: int = 0,
     device: torch.device | str = "cpu",
     recv_timeout: float = 30.0,
 ) -> TrainResult:
@@ -96,17 +99,19 @@ def train_pipeline_inprocess(
             next_peer=peer_of_stage.get(a.stage_id + 1),
             recv_timeout=recv_timeout,
         )
+        opt = build_optimizer(optimizer, unique, lr, weight_decay)
         runtimes.append(
             StageRuntime(
                 cfg,
                 blocks,
                 spec,
                 hub.transport(a.worker_id),
-                build_optimizer(optimizer, unique, lr),
+                opt,
                 device,
                 tie_links=links,
                 max_grad_norm=max_grad_norm,
                 grad_norm_reducer=reducer,
+                scheduler=build_scheduler(opt, lr_schedule, total_steps=len(batches), warmup_steps=warmup_steps),
                 on_grads_ready=capture,
             )
         )
@@ -116,7 +121,7 @@ def train_pipeline_inprocess(
 
     def run(rt: StageRuntime) -> None:
         try:
-            init_tied_values(rt.tie_links, rt.transport, rt.cfg.stage_id, recv_timeout)
+            rt.setup()
             for step, batch in enumerate(batches):
                 loss = rt.run_step(step, batch if rt.cfg.is_first else None)
                 if loss is not None:

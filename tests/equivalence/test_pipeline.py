@@ -179,3 +179,17 @@ def test_inplace_edit_of_a_received_float_constant_matches_reference():
     pipe = train_pipeline_inprocess(spec, _regression_batches(3), plan, schedule="gpipe", **common)
     report = compare_training(ref, pipe, rtol=0.0, atol=0.0)
     assert report.passed, str(report)
+
+
+def test_lr_schedule_and_weight_decay_match_reference():
+    spec = tiny_spec(CFG)
+    common = dict(
+        seed=12, optimizer="adamw", lr=3e-3, weight_decay=0.1, lr_schedule="cosine", warmup_steps=2,
+        num_microbatches=2,
+    )
+    ref = train_reference(spec, tiny_data(6), **common)
+    pipe = train_pipeline_inprocess(spec, tiny_data(6), plan_for(spec, 3), schedule="1f1b", **common)
+    report = compare_training(ref, pipe, rtol=0.0, atol=0.0)
+    assert report.passed, str(report)
+    constant = train_reference(spec, tiny_data(6), **{**common, "lr_schedule": "constant"})
+    assert not compare_training(constant, pipe).passed  # the schedule really changed the run

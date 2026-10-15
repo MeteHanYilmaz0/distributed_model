@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from .batching import split_microbatches, to_device
-from .optim import build_optimizer
+from .optim import build_optimizer, build_scheduler
 from .spec import ModelSpec, build_blocks, forward_chain, get_tied_parameters
 from .ties import tie_local_members
 
@@ -53,15 +53,20 @@ def train_reference(
     lr: float,
     num_microbatches: int = 1,
     max_grad_norm: float | None = None,
+    weight_decay: float = 0.0,
+    lr_schedule: str = "constant",
+    warmup_steps: int = 0,
     device: torch.device | str = "cpu",
 ) -> TrainResult:
     """Train the whole model in one process. With num_microbatches > 1 the batch is split exactly
     like the pipeline splits it and gradients are accumulated in micro-batch order."""
+    batches = list(batches)
     blocks = build_blocks(spec, 0, spec.num_blocks(), seed=seed, device=device)
     tie_local_members(get_tied_parameters(spec), dict(enumerate(blocks)))
     params = named_block_params(blocks, 0)
     unique = list({id(p): p for p in params.values()}.values())
-    opt = build_optimizer(optimizer, unique, lr)
+    opt = build_optimizer(optimizer, unique, lr, weight_decay)
+    scheduler = build_scheduler(opt, lr_schedule, total_steps=len(batches), warmup_steps=warmup_steps)
     losses: list[float] = []
     grads: dict[str, torch.Tensor | None] = {}
     for step, (inputs, labels) in enumerate(batches):
@@ -76,6 +81,8 @@ def train_reference(
         if max_grad_norm is not None:
             torch.nn.utils.clip_grad_norm_(unique, max_grad_norm)
         opt.step()
+        if scheduler is not None:
+            scheduler.step()
         opt.zero_grad(set_to_none=True)
         losses.append(loss_sum)
     return TrainResult(losses, grads, snapshot_values(params))
