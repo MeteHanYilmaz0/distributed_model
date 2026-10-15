@@ -21,7 +21,10 @@ class Transport(Protocol):
     def mailbox(self) -> Mailbox: ...
 
     def send(self, peer: str, msg: Message) -> None:
-        """Queue msg for delivery to peer's mailbox. Must not block on the receiver."""
+        """Queue msg for delivery to peer's mailbox. Must not block on the receiver.
+
+        The message is serialised before send returns, so the caller may modify or reuse its
+        tensors afterwards."""
         ...
 
     def close(self) -> None: ...
