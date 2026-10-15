@@ -1,0 +1,250 @@
+"""The coordinator: registers workers, plans the partition, deploys stages and drives every step.
+
+Tensors never pass through the coordinator; it only exchanges small control messages.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import math
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+
+from .config import RunConfig
+from .loading import load_object, runtime_versions, source_hash, version_mismatch
+from .partition import EqualParamsPartitioner, ManualPartitioner, PartitionPlan, WorkerInfo
+from .spec import block_infos, get_tied_parameters, validate_tied_parameters
+from .transport import AuthError, FramingError, Message
+from .transport.auth import server_handshake
+from .transport.stream import read_message, write_message
+
+
+class CoordinatorError(RuntimeError):
+    """The run was aborted; the message names the worker and the cause."""
+
+
+@dataclass
+class RunResult:
+    losses: list[float]
+    plan: PartitionPlan
+    run_dir: Path
+
+
+@dataclass
+class _Worker:
+    name: str
+    writer: asyncio.StreamWriter
+    data_addr: tuple[str, int]
+    device: str
+
+
+class Coordinator:
+    def __init__(
+        self,
+        cfg: RunConfig,
+        token: bytes,
+        *,
+        host: str,
+        port: int,
+        log: Callable[[str], None] = print,
+        handshake_timeout: float = 10.0,
+    ) -> None:
+        self.cfg = cfg
+        self._token = token
+        self._host = host
+        self._port = port
+        self._log = log
+        self._handshake_timeout = handshake_timeout
+        self._workers: dict[str, _Worker] = {}
+        self._events: asyncio.Queue[tuple[str, Message | None]] = asyncio.Queue()
+        self._all_registered = asyncio.Event()
+        self._server: asyncio.base_events.Server | None = None
+
+    @property
+    def expected(self) -> int:
+        return self.cfg.cluster.expected_workers
+
+    async def start(self) -> int:
+        """Start accepting workers; returns the bound port."""
+        self._server = await asyncio.start_server(self._on_connect, self._host, self._port)
+        port = self._server.sockets[0].getsockname()[1]
+        self._log(f"coordinator listening on {self._host}:{port}, waiting for {self.expected} workers")
+        return port
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+        for w in self._workers.values():
+            w.writer.close()
+
+    # --- registration -----------------------------------------------------------------------
+
+    async def _on_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        name = None
+        try:
+            await server_handshake(reader, writer, self._token, self._handshake_timeout)
+            msg = await asyncio.wait_for(read_message(reader, max_payload_bytes=0), self._handshake_timeout)
+            problem = self._registration_problem(msg.header)
+            if problem is not None:
+                self._log(f"rejected a worker: {problem}")
+                await write_message(writer, Message({"type": "reject", "reason": problem}))
+                return
+            name = msg.header["name"]
+            host, port = msg.header["data_addr"]
+            device = str(msg.header.get("device", "?"))
+            self._workers[name] = _Worker(name, writer, (host, port), device)
+            await write_message(writer, Message({"type": "welcome"}))
+            self._log(f"worker {name} registered ({len(self._workers)}/{self.expected}), data {host}:{port}, {device}")
+            if len(self._workers) == self.expected:
+                self._all_registered.set()
+            while True:
+                await self._events.put((name, await read_message(reader, max_payload_bytes=0)))
+        except AuthError:
+            self._log("rejected a connection with a wrong token")
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, FramingError):
+            pass
+        finally:
+            if name is not None:
+                await self._events.put((name, None))  # None = disconnected
+            writer.close()
+
+    def _registration_problem(self, h: dict[str, Any]) -> str | None:
+        if h.get("type") != "register":
+            return "expected a register message"
+        name = h.get("name")
+        if not isinstance(name, str) or not name:
+            return "the worker name must be a non-empty string"
+        if name in self._workers:
+            return f"a worker named {name!r} is already registered; give every worker a unique --name"
+        if len(self._workers) >= self.expected:
+            return f"the run already has its {self.expected} workers"
+        order = self.cfg.partition.worker_order
+        if order is not None and name not in order:
+            return f"worker {name!r} is not listed in partition.worker_order"
+        addr = h.get("data_addr")
+        if not (isinstance(addr, list) and len(addr) == 2 and isinstance(addr[0], str) and type(addr[1]) is int):
+            return "data_addr must be [host, port]"
+        mismatch = version_mismatch(runtime_versions(), h.get("versions"))
+        if mismatch is not None:
+            return f"incompatible versions ({mismatch})"
+        return None
+
+    # --- the run ----------------------------------------------------------------------------
+
+    async def run(self) -> RunResult:
+        try:
+            return await self._run()
+        except CoordinatorError:
+            raise
+        except Exception as e:
+            await self.abort(f"coordinator failed: {type(e).__name__}: {e}")
+
+    async def abort(self, reason: str) -> NoReturn:
+        """Tell every worker to stop, then raise CoordinatorError(reason)."""
+        self._log(f"aborting: {reason}")
+        await self._broadcast({"type": "abort", "reason": reason})
+        raise CoordinatorError(reason)
+
+    async def _run(self) -> RunResult:
+        cfg = self.cfg
+        await self._all_registered.wait()
+        spec = load_object(cfg.model.spec)(cfg.model.config)
+        infos = block_infos(spec)
+        validate_tied_parameters(get_tied_parameters(spec), infos)
+        names = list(cfg.partition.worker_order or self._workers)
+        partitioner = (
+            ManualPartitioner(cfg.partition.boundaries) if cfg.partition.strategy == "manual" else EqualParamsPartitioner()
+        )
+        plan = partitioner.plan(infos, [WorkerInfo(n) for n in names])
+        run_dir = Path(cfg.run.output_dir) / f"{cfg.run.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "plan.json").write_text(json.dumps([dataclasses.asdict(a) for a in plan.stages], indent=2))
+
+        hashes = {"model": source_hash(cfg.model.spec), "data": source_hash(cfg.data.fn)}
+        peers = {str(a.stage_id): [a.worker_id, *self._workers[a.worker_id].data_addr] for a in plan.stages}
+        rows = [[a.stage_id, a.worker_id, a.block_start, a.block_end] for a in plan.stages]
+        for a in plan.stages:
+            self._log(f"stage {a.stage_id}: blocks [{a.block_start}, {a.block_end}) -> worker {a.worker_id}")
+            await self._send(
+                a.worker_id,
+                {
+                    "type": "assign",
+                    "config": cfg.to_dict(),
+                    "stage": {"id": a.stage_id, "num_stages": plan.num_stages, "start": a.block_start, "end": a.block_end},
+                    "plan": rows,
+                    "peers": peers,
+                    "hashes": hashes,
+                },
+            )
+        await self._wait_all("ready", "setting up")
+
+        losses: list[float] = []
+        with open(run_dir / "metrics.jsonl", "w", encoding="utf-8") as metrics:
+            for step in range(cfg.run.steps):
+                start = time.monotonic()
+                await self._broadcast({"type": "step", "step": step})
+                loss = await self._collect_step(step, plan.num_stages)
+                elapsed = time.monotonic() - start
+                losses.append(loss)
+                metrics.write(json.dumps({"step": step, "loss": loss, "step_time_s": round(elapsed, 6)}) + "\n")
+                metrics.flush()
+                self._log(f"step {step + 1}/{cfg.run.steps}  loss {loss:.4f}  ({elapsed:.2f} s)")
+        await self._broadcast({"type": "shutdown"})
+        self._log(f"done, results in {run_dir}")
+        return RunResult(losses, plan, run_dir)
+
+    async def _next_event(self, phase: str) -> tuple[str, Message]:
+        name, msg = await self._events.get()
+        if msg is None:
+            await self.abort(f"worker {name} disconnected while {phase}")
+        if msg.header.get("type") == "error":
+            self._log(f"worker {name} traceback:\n{msg.header.get('traceback', '')}")
+            await self.abort(f"worker {name} failed while {phase}: {msg.header.get('message')}")
+        return name, msg
+
+    async def _wait_all(self, kind: str, phase: str) -> None:
+        pending = set(self._workers)
+        while pending:
+            name, msg = await self._next_event(phase)
+            if msg.header.get("type") != kind:
+                await self.abort(f"unexpected {msg.header.get('type')!r} from worker {name} while {phase}")
+            pending.discard(name)
+
+    async def _collect_step(self, step: int, num_stages: int) -> float:
+        phase = f"running step {step}"
+        pending = set(self._workers)
+        loss: float | None = None
+        norms: dict[str, float] = {}
+        while pending:
+            name, msg = await self._next_event(phase)
+            kind = msg.header.get("type")
+            if kind == "step_done" and msg.header.get("step") == step:
+                pending.discard(name)
+                if msg.header.get("loss") is not None:
+                    loss = float(msg.header["loss"])
+            elif kind == "norm" and msg.header.get("step") == step:
+                norms[name] = float(msg.header["value"])
+                if len(norms) == num_stages:
+                    total = math.fsum(norms.values())  # exact, so independent of arrival order
+                    await self._broadcast({"type": "norm_total", "step": step, "total": total})
+                    norms = {}
+            else:
+                await self.abort(f"unexpected {kind!r} from worker {name} while {phase}")
+        if loss is None:
+            await self.abort(f"no loss reported for step {step}")
+        return loss
+
+    async def _send(self, name: str, header: dict[str, Any]) -> None:
+        await write_message(self._workers[name].writer, Message(header))
+
+    async def _broadcast(self, header: dict[str, Any]) -> None:
+        for name in list(self._workers):
+            try:
+                await self._send(name, header)
+            except (ConnectionError, RuntimeError):
+                pass  # its disconnect event reports the failure

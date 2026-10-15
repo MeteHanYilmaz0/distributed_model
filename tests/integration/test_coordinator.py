@@ -1,0 +1,112 @@
+import asyncio
+import socket
+
+import pytest
+
+from dmodel.config import parse_config
+from dmodel.control import ControlClient
+from dmodel.coordinator import Coordinator
+from dmodel.loading import runtime_versions
+from dmodel.transport import AuthError, IOThread, Message
+from dmodel.transport.auth import client_handshake, server_handshake
+from dmodel.transport.stream import read_message, write_message
+
+
+def _cfg(expected=2, **partition):
+    data = {
+        "run": {"name": "t", "steps": 1},
+        "model": {"spec": "examples.tiny_gpt.model:spec"},
+        "data": {"fn": "examples.tiny_gpt.data:batches"},
+        "training": {"global_batch": 4, "micro_batches": 2, "lr": 0.01},
+        "cluster": {"expected_workers": expected},
+    }
+    if partition:
+        data["partition"] = partition
+    return parse_config(data)
+
+
+async def _register(port, token, name, versions=None):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    await client_handshake(reader, writer, token, 5)
+    header = {
+        "type": "register",
+        "name": name,
+        "data_addr": ["127.0.0.1", 1],
+        "device": "cpu",
+        "versions": versions or runtime_versions(),
+    }
+    await write_message(writer, Message(header))
+    reply = await read_message(reader, max_payload_bytes=0)
+    return reply.header, writer
+
+
+def test_registration_rules():
+    async def scenario():
+        logs = []
+        coordinator = Coordinator(_cfg(expected=2), b"tok", host="127.0.0.1", port=0, log=logs.append)
+        port = await coordinator.start()
+        with pytest.raises(AuthError):
+            await _register(port, b"wrong", "x")
+        ok, _ = await _register(port, b"tok", "a")
+        assert ok["type"] == "welcome"
+        dup, _ = await _register(port, b"tok", "a")
+        assert dup["type"] == "reject" and "already registered" in dup["reason"]
+        old, _ = await _register(port, b"tok", "b", versions={**runtime_versions(), "torch": "0.0.1"})
+        assert old["type"] == "reject" and "incompatible versions" in old["reason"]
+        ok2, _ = await _register(port, b"tok", "b")
+        assert ok2["type"] == "welcome"
+        full, _ = await _register(port, b"tok", "c")
+        assert full["type"] == "reject" and "already has its 2 workers" in full["reason"]
+        assert any("wrong token" in line for line in logs)
+        await coordinator.close()
+
+    asyncio.run(scenario())
+
+
+def test_worker_order_rejects_unknown_names():
+    async def scenario():
+        coordinator = Coordinator(
+            _cfg(expected=2, worker_order=["a", "b"]), b"tok", host="127.0.0.1", port=0, log=lambda _: None
+        )
+        port = await coordinator.start()
+        reply, _ = await _register(port, b"tok", "z")
+        assert reply["type"] == "reject" and "worker_order" in reply["reason"]
+        await coordinator.close()
+
+    asyncio.run(scenario())
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_worker_may_start_before_the_coordinator():
+    io = IOThread()
+    port = _free_port()
+
+    async def late_server():
+        await asyncio.sleep(1.0)
+
+        async def handle(reader, writer):
+            await server_handshake(reader, writer, b"tok", 5)
+            await asyncio.sleep(5)
+
+        return await asyncio.start_server(handle, "127.0.0.1", port)
+
+    server_future = io.submit(late_server())
+    client = ControlClient(io, b"tok")
+    client.connect("127.0.0.1", port, timeout=10)
+    assert client.local_host == "127.0.0.1"
+    client.close()
+    server_future.result(5).close()
+    io.stop()
+
+
+def test_unreachable_coordinator_gives_up_with_a_clear_error():
+    io = IOThread()
+    client = ControlClient(io, b"tok")
+    with pytest.raises(ConnectionError, match="cannot reach the coordinator"):
+        client.connect("127.0.0.1", _free_port(), timeout=1.5)
+    io.stop()
