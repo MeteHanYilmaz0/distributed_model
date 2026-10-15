@@ -1,0 +1,191 @@
+"""A worker process: registers with the coordinator, builds its stage, and trains it."""
+
+from __future__ import annotations
+
+import traceback
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from .config import RunConfig
+from .control import ControlClient
+from .loading import load_object, runtime_versions, source_hash
+from .optim import build_optimizer, build_scheduler
+from .partition import PartitionPlan, StageAssignment
+from .spec import build_blocks, get_tied_parameters
+from .stage import StageConfig, StageRuntime
+from .ties import resolve_ties
+from .transport import IOThread, MailboxClosed, TcpTransport
+
+
+class WorkerError(RuntimeError):
+    """This worker cannot take part in the run (rejected, mismatched code, setup failure)."""
+
+
+class WorkerAborted(RuntimeError):
+    """The run was stopped by the coordinator, usually because another worker failed."""
+
+
+@dataclass(frozen=True)
+class WorkerOptions:
+    coordinator: tuple[str, int]
+    token: bytes
+    name: str
+    listen: tuple[str, int] = ("0.0.0.0", 0)
+    advertise: str | None = None  # address peers use to reach us; default: our side of the coordinator link
+    device: str = "cpu"
+    threads: int | None = None
+    connect_timeout: float = 30.0
+
+
+def run_worker(opts: WorkerOptions, log: Callable[[str], None] = print) -> None:
+    """Take part in one run until the coordinator says shutdown. Raises WorkerError,
+    WorkerAborted, or the exception that broke the stage (after reporting it)."""
+    if opts.threads:
+        torch.set_num_threads(opts.threads)
+    io = IOThread()
+    transport = TcpTransport(io, opts.token)
+    control = ControlClient(io, opts.token)
+    control.on_abort(transport.mailbox.close)  # wakes a stage waiting for data
+    try:
+        port = transport.listen(*opts.listen)
+        control.connect(*opts.coordinator, timeout=opts.connect_timeout)
+        control.send(
+            {
+                "type": "register",
+                "name": opts.name,
+                "data_addr": [opts.advertise or control.local_host, port],
+                "device": opts.device,
+                "versions": runtime_versions(),
+            }
+        )
+        reply = control.recv(timeout=opts.connect_timeout)
+        _raise_if_stopped(reply.header)
+        log(f"[{opts.name}] registered, waiting for the other workers")
+        assign = control.recv()
+        _raise_if_stopped(assign.header)
+        try:
+            stage, batches = _setup(assign.header, transport, control, opts)
+            control.send({"type": "ready"})
+            log(f"[{opts.name}] stage {stage.cfg.stage_id} ready")
+            _train(stage, batches, control)
+        except (WorkerAborted, WorkerError) as e:
+            if isinstance(e, WorkerError):
+                _report(control, e)
+            raise
+        except Exception as e:
+            if control.abort_reason is not None:
+                raise WorkerAborted(control.abort_reason) from e
+            _report(control, e)
+            raise
+    finally:
+        transport.close()
+        control.close()
+        io.stop()
+
+
+def _raise_if_stopped(header: dict[str, Any]) -> None:
+    kind = header.get("type")
+    if kind == "reject":
+        raise WorkerError(f"the coordinator rejected this worker: {header.get('reason')}")
+    if kind == "abort":
+        raise WorkerAborted(str(header.get("reason")))
+
+
+def _report(control: ControlClient, exc: BaseException) -> None:
+    try:
+        control.send({"type": "error", "message": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
+    except Exception:  # noqa: BLE001 - the coordinator may already be gone
+        pass
+
+
+def _check_hash(key: str, path: str, expected: str) -> None:
+    if source_hash(path) != expected:
+        raise WorkerError(
+            f"{key} {path!r} differs from the coordinator's copy (source hash mismatch); "
+            "every machine needs the same version of the code"
+        )
+
+
+def _setup(
+    header: dict[str, Any], transport: TcpTransport, control: ControlClient, opts: WorkerOptions
+) -> tuple[StageRuntime, Iterator | None]:
+    cfg = RunConfig.from_dict(header["config"])
+    t = cfg.training
+    stage_id = header["stage"]["id"]
+    num_stages = header["stage"]["num_stages"]
+    start, end = header["stage"]["start"], header["stage"]["end"]
+    plan = PartitionPlan(tuple(StageAssignment(*row) for row in header["plan"]))
+    peers = {int(s): (name, host, port) for s, (name, host, port) in header["peers"].items()}
+    peer_of_stage = {s: name for s, (name, _, _) in peers.items()}
+
+    _check_hash("model.spec", cfg.model.spec, header["hashes"]["model"])
+    spec = load_object(cfg.model.spec)(cfg.model.config)
+    batches = None
+    if stage_id == 0:
+        _check_hash("data.fn", cfg.data.fn, header["hashes"]["data"])
+        batches = iter(load_object(cfg.data.fn)(cfg.model.config, cfg.run.seed, t.global_batch))
+
+    blocks = build_blocks(spec, start, end, seed=cfg.run.seed, device=opts.device)
+    by_index = {start + i: b for i, b in enumerate(blocks)}
+    links = resolve_ties(get_tied_parameters(spec), plan, stage_id, by_index, peer_of_stage)
+    needed = {s for s in (stage_id - 1, stage_id + 1) if 0 <= s < num_stages}
+    needed |= {s for link in links for s in link.peers}
+    for s in sorted(needed):
+        name, host, port = peers[s]
+        transport.connect(name, host, port, timeout=opts.connect_timeout)
+
+    params = list({id(p): p for b in blocks for p in b.parameters()}.values())
+    optimizer = build_optimizer(t.optimizer, params, t.lr, t.weight_decay)
+    reducer = None
+    if t.max_grad_norm is not None:
+
+        def reducer(step: int, value: float) -> float:
+            return control.reduce_norm(step, value, timeout=t.recv_timeout)
+
+    stage = StageRuntime(
+        StageConfig(
+            stage_id=stage_id,
+            num_stages=num_stages,
+            num_microbatches=t.micro_batches,
+            schedule=t.schedule,
+            prev_peer=peer_of_stage.get(stage_id - 1),
+            next_peer=peer_of_stage.get(stage_id + 1),
+            recv_timeout=t.recv_timeout,
+        ),
+        blocks,
+        spec,
+        transport,
+        optimizer,
+        opts.device,
+        tie_links=links,
+        max_grad_norm=t.max_grad_norm,
+        grad_norm_reducer=reducer,
+        scheduler=build_scheduler(optimizer, t.lr_schedule, total_steps=cfg.run.steps, warmup_steps=t.warmup_steps),
+    )
+    stage.setup()
+    return stage, batches
+
+
+def _train(stage: StageRuntime, batches: Iterator | None, control: ControlClient) -> None:
+    while True:
+        msg = control.recv()
+        kind = msg.header.get("type")
+        if kind == "step":
+            step = msg.header["step"]
+            batch = next(batches) if batches is not None else None
+            try:
+                loss = stage.run_step(step, batch)
+            except MailboxClosed:
+                if control.abort_reason is not None:
+                    raise WorkerAborted(control.abort_reason) from None
+                raise
+            control.send({"type": "step_done", "step": step, "loss": loss})
+        elif kind == "shutdown":
+            return
+        elif kind == "abort":
+            raise WorkerAborted(str(msg.header.get("reason")))
+        else:
+            raise WorkerError(f"unexpected message {kind!r} from the coordinator")

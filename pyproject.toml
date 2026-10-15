@@ -13,6 +13,9 @@ dependencies = ["torch>=2.3", "numpy>=1.26"]
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-timeout>=2.3"]
 
+[project.scripts]
+dmodel = "dmodel.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

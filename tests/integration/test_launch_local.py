@@ -1,0 +1,103 @@
+import itertools
+import time
+
+import pytest
+
+import dmodel.coordinator
+from dmodel.config import parse_config
+from dmodel.coordinator import CoordinatorError
+from dmodel.launch import launch_local
+from dmodel.verify import TrainResult, compare_training, train_reference
+from examples.tiny_gpt.data import batches
+from examples.tiny_gpt.model import spec as tiny_spec
+
+MODEL = {"n_layers": 4, "d_model": 32, "n_heads": 4, "vocab": 64, "seq_len": 16}
+
+
+def _cfg(tmp_path, steps=4, spec="examples.tiny_gpt.model:spec", model=MODEL, **training):
+    return parse_config(
+        {
+            "run": {"name": "it", "steps": steps, "seed": 3, "output_dir": str(tmp_path)},
+            "model": {"spec": spec, "config": model},
+            "data": {"fn": "examples.tiny_gpt.data:batches"},
+            "training": {"global_batch": 8, "micro_batches": 2, "lr": 0.003, "recv_timeout": 30, **training},
+            "cluster": {"expected_workers": 3},
+        }
+    )
+
+
+def _reference(cfg):
+    t = cfg.training
+    data = list(itertools.islice(batches(cfg.model.config, cfg.run.seed, t.global_batch), cfg.run.steps))
+    return train_reference(
+        tiny_spec(cfg.model.config),
+        data,
+        seed=cfg.run.seed,
+        optimizer=t.optimizer,
+        lr=t.lr,
+        num_microbatches=t.micro_batches,
+        max_grad_norm=t.max_grad_norm,
+        weight_decay=t.weight_decay,
+        lr_schedule=t.lr_schedule,
+        warmup_steps=t.warmup_steps,
+    )
+
+
+def _quiet(_):
+    pass
+
+
+def test_three_worker_processes_match_the_reference_bit_for_bit(tmp_path):
+    cfg = _cfg(tmp_path, schedule="1f1b")
+    result = launch_local(cfg, threads=1, log=_quiet)
+    assert result.losses == _reference(cfg).losses
+    assert (result.run_dir / "metrics.jsonl").read_text().count("\n") == cfg.run.steps
+    assert (result.run_dir / "plan.json").exists()
+
+
+def test_ties_clipping_and_lr_schedule_across_processes(tmp_path):
+    cfg = _cfg(
+        tmp_path,
+        model={**MODEL, "tie_embeddings": True},
+        schedule="gpipe",
+        optimizer="sgd",
+        lr=0.5,
+        max_grad_norm=0.05,
+        lr_schedule="cosine",
+        warmup_steps=1,
+    )
+    result = launch_local(cfg, threads=1, log=_quiet)
+    ref = _reference(cfg)
+    report = compare_training(TrainResult(ref.losses, {}, {}), TrainResult(result.losses, {}, {}), rtol=1e-5, atol=1e-6)
+    assert report.passed, str(report)
+
+
+def test_an_error_in_a_worker_stops_the_run_with_that_error(tmp_path):
+    cfg = _cfg(tmp_path, spec="tests.integration.specs:exploding_spec")
+    procs = []
+    with pytest.raises(CoordinatorError, match="boom in loss"):
+        launch_local(cfg, threads=1, log=_quiet, on_workers_started=procs.extend)
+    assert all(p.returncode is not None for p in procs)
+
+
+def test_a_killed_worker_stops_the_run_promptly(tmp_path):
+    cfg = _cfg(tmp_path, steps=200, spec="tests.integration.specs:slow_spec")
+    procs = []
+    killed_at = []
+
+    def log(line):
+        if line.startswith("step 2/") and not killed_at:
+            procs[1].kill()
+            killed_at.append(time.monotonic())
+
+    with pytest.raises(CoordinatorError, match="local-1"):
+        launch_local(cfg, threads=1, log=log, on_workers_started=procs.extend)
+    assert time.monotonic() - killed_at[0] < 15
+    assert all(p.returncode is not None for p in procs)
+
+
+def test_mismatched_model_code_is_reported_before_training(tmp_path, monkeypatch):
+    real = dmodel.coordinator.source_hash
+    monkeypatch.setattr(dmodel.coordinator, "source_hash", lambda path: "0" * 64 if "model" in path else real(path))
+    with pytest.raises(CoordinatorError, match="differs from the coordinator's copy"):
+        launch_local(_cfg(tmp_path), threads=1, log=_quiet)

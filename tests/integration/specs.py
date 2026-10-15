@@ -1,0 +1,24 @@
+"""Model specs used by integration tests; worker subprocesses import them by path."""
+
+import time
+
+from examples.tiny_gpt.model import TinyGPTSpec
+
+
+class _Exploding(TinyGPTSpec):
+    def loss(self, logits, labels):
+        raise RuntimeError("boom in loss")
+
+
+class _Slow(TinyGPTSpec):
+    def loss(self, logits, labels):
+        time.sleep(0.2)
+        return super().loss(logits, labels)
+
+
+def exploding_spec(cfg):
+    return _Exploding(cfg)
+
+
+def slow_spec(cfg):
+    return _Slow(cfg)
