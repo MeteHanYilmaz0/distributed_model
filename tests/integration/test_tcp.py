@@ -128,3 +128,22 @@ def test_a_non_ascii_mac_is_rejected_like_any_wrong_token(io):
         return (await read_message(reader, max_payload_bytes=0)).header
 
     assert io.run(bad_auth(), timeout=10)["type"] == "auth_failed"
+
+
+def test_client_rejects_a_server_that_does_not_know_the_token(io):
+    # A worker must not obey whoever answers at the coordinator address: the server has to prove
+    # it knows the token too, or the worker could be told to import and run arbitrary code.
+    async def impostor(reader, writer):
+        await write_message(writer, Message({"type": "challenge", "nonce": "ab" * 16}))
+        await read_message(reader, max_payload_bytes=0)
+        await write_message(writer, Message({"type": "auth_ok"}))
+
+    async def start():
+        return await asyncio.start_server(impostor, "127.0.0.1", 0)
+
+    server = io.run(start(), timeout=5)
+    port = server.sockets[0].getsockname()[1]
+    a = TcpTransport(io, b"secret")
+    with pytest.raises(ConnectionError, match="token"):
+        a.connect("fake", "127.0.0.1", port)
+    server.close()
