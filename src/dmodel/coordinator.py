@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import ipaddress
 import json
 import math
 import time
@@ -22,6 +23,15 @@ from .spec import block_infos, get_tied_parameters, validate_tied_parameters
 from .transport import AuthError, FramingError, Message
 from .transport.auth import server_handshake
 from .transport.stream import read_message, write_message
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False  # a host name other than localhost: assume it resolves on the LAN
 
 
 class CoordinatorError(RuntimeError):
@@ -158,6 +168,12 @@ class Coordinator:
     async def _run(self) -> RunResult:
         cfg = self.cfg
         await self._all_registered.wait()
+        local = sorted(n for n, w in self._workers.items() if _is_loopback(w.data_addr[0]))
+        if local and len(local) < len(self._workers):
+            await self.abort(
+                f"workers {', '.join(local)} advertise a loopback address that the other machines cannot reach; "
+                "start them with --advertise <their LAN address> or connect them to the coordinator's LAN address"
+            )
         spec = load_object(cfg.model.spec)(cfg.model.config)
         infos = block_infos(spec)
         validate_tied_parameters(get_tied_parameters(spec), infos)

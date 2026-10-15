@@ -5,7 +5,7 @@ import pytest
 
 from dmodel.config import parse_config
 from dmodel.control import ControlClient
-from dmodel.coordinator import Coordinator
+from dmodel.coordinator import Coordinator, CoordinatorError
 from dmodel.loading import runtime_versions
 from dmodel.transport import AuthError, IOThread, Message
 from dmodel.transport.auth import client_handshake, server_handshake
@@ -25,13 +25,13 @@ def _cfg(expected=2, **partition):
     return parse_config(data)
 
 
-async def _register(port, token, name, versions=None):
+async def _register(port, token, name, versions=None, host="127.0.0.1"):
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     await client_handshake(reader, writer, token, 5)
     header = {
         "type": "register",
         "name": name,
-        "data_addr": ["127.0.0.1", 1],
+        "data_addr": [host, 1],
         "device": "cpu",
         "versions": versions or runtime_versions(),
     }
@@ -130,6 +130,24 @@ def test_a_worker_that_leaves_before_the_run_frees_its_name_and_slot():
             await asyncio.sleep(0.05)
         assert again["type"] == "welcome", again
         assert any("left before the run started" in line for line in logs)
+        await coordinator.close()
+
+    asyncio.run(scenario())
+
+
+def test_mixing_loopback_and_lan_data_addresses_is_rejected_before_training():
+    # A worker on the coordinator's machine that connected via 127.0.0.1 would advertise an address
+    # the other machines cannot reach; say so up front instead of timing out mid-step.
+    async def scenario():
+        coordinator = Coordinator(_cfg(expected=2), b"tok", host="127.0.0.1", port=0, log=lambda _: None)
+        port = await coordinator.start()
+        connected = []
+        for name, host in (("local", "127.0.0.1"), ("remote", "10.0.0.5")):
+            reply, writer = await _register(port, b"tok", name, host=host)
+            assert reply["type"] == "welcome"
+            connected.append(writer)
+        with pytest.raises(CoordinatorError, match="loopback.*--advertise"):
+            await asyncio.wait_for(coordinator.run(), 10)
         await coordinator.close()
 
     asyncio.run(scenario())
