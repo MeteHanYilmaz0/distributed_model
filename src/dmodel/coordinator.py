@@ -80,11 +80,30 @@ class Coordinator:
         return self.cfg.cluster.expected_workers
 
     async def start(self) -> int:
-        """Start accepting workers; returns the bound port."""
+        """Check that the run can be planned, then start accepting workers; returns the bound port.
+        A broken configuration raises CoordinatorError here, before any worker joins."""
+        self._prepare()
         self._server = await asyncio.start_server(self._on_connect, self._host, self._port)
         port = self._server.sockets[0].getsockname()[1]
         self._log(f"coordinator listening on {self._host}:{port}, waiting for {self.expected} workers")
         return port
+
+    def _prepare(self) -> None:
+        cfg = self.cfg
+        try:
+            spec = load_object(cfg.model.spec)(cfg.model.config)
+            self._infos = block_infos(spec)
+            validate_tied_parameters(get_tied_parameters(spec), self._infos)
+            load_object(cfg.data.fn)
+            names = cfg.partition.worker_order or [f"worker-{i}" for i in range(self.expected)]
+            self._partitioner().plan(self._infos, [WorkerInfo(n) for n in names])  # validates the split
+            self._hashes = {"model": source_hash(cfg.model.spec), "data": source_hash(cfg.data.fn)}
+        except Exception as e:
+            raise CoordinatorError(f"the run cannot start: {type(e).__name__}: {e}") from e
+
+    def _partitioner(self) -> EqualParamsPartitioner | ManualPartitioner:
+        p = self.cfg.partition
+        return ManualPartitioner(p.boundaries) if p.strategy == "manual" else EqualParamsPartitioner()
 
     async def close(self) -> None:
         if self._server is not None:
@@ -174,19 +193,12 @@ class Coordinator:
                 f"workers {', '.join(local)} advertise a loopback address that the other machines cannot reach; "
                 "start them with --advertise <their LAN address> or connect them to the coordinator's LAN address"
             )
-        spec = load_object(cfg.model.spec)(cfg.model.config)
-        infos = block_infos(spec)
-        validate_tied_parameters(get_tied_parameters(spec), infos)
         names = list(cfg.partition.worker_order or self._workers)
-        partitioner = (
-            ManualPartitioner(cfg.partition.boundaries) if cfg.partition.strategy == "manual" else EqualParamsPartitioner()
-        )
-        plan = partitioner.plan(infos, [WorkerInfo(n) for n in names])
+        plan = self._partitioner().plan(self._infos, [WorkerInfo(n) for n in names])
         run_dir = Path(cfg.run.output_dir) / f"{cfg.run.name}-{time.strftime('%Y%m%d-%H%M%S')}"
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "plan.json").write_text(json.dumps([dataclasses.asdict(a) for a in plan.stages], indent=2))
 
-        hashes = {"model": source_hash(cfg.model.spec), "data": source_hash(cfg.data.fn)}
         peers = {str(a.stage_id): [a.worker_id, *self._workers[a.worker_id].data_addr] for a in plan.stages}
         rows = [[a.stage_id, a.worker_id, a.block_start, a.block_end] for a in plan.stages]
         for a in plan.stages:
@@ -199,7 +211,7 @@ class Coordinator:
                     "stage": {"id": a.stage_id, "num_stages": plan.num_stages, "start": a.block_start, "end": a.block_end},
                     "plan": rows,
                     "peers": peers,
-                    "hashes": hashes,
+                    "hashes": self._hashes,
                 },
             )
         await self._wait_all("ready", "setting up")

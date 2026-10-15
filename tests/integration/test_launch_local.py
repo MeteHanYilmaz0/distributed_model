@@ -101,3 +101,13 @@ def test_mismatched_model_code_is_reported_before_training(tmp_path, monkeypatch
     monkeypatch.setattr(dmodel.coordinator, "source_hash", lambda path: "0" * 64 if "model" in path else real(path))
     with pytest.raises(CoordinatorError, match="differs from the coordinator's copy"):
         launch_local(_cfg(tmp_path), threads=1, log=_quiet)
+
+
+def test_a_broken_run_configuration_fails_before_any_worker_starts(tmp_path):
+    cfg = _cfg(tmp_path, spec="examples.tiny_gpt.modle:spec")  # typo in the module name
+    started = []
+    start = time.monotonic()
+    with pytest.raises(CoordinatorError, match="cannot import"):
+        launch_local(cfg, threads=1, log=_quiet, on_workers_started=started.append)
+    assert started == []
+    assert time.monotonic() - start < 10
