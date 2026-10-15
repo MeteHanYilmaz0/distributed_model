@@ -307,7 +307,7 @@ Durum: sahip olunan bloklar (`nn.Sequential`), optimizer, isteğe bağlı LR sch
 
 ### 4.6 Veri yükleme
 
-- Kullanıcı `data.fn` ile `batches(cfg, seed) -> Iterator[tuple[inputs, labels]]` sağlar; her eleman bir **global batch**tir.
+- Kullanıcı `data.fn` ile `batches(model_cfg, seed, global_batch) -> Iterator[tuple[inputs, labels]]` sağlar; her eleman bir **global batch**tir (`model_cfg` = `[model].config`; global batch boyutu yapılandırmadan gelir).
 - Yalnızca stage 0 veri okur; global batch 0. boyut boyunca M mikro-batch'e bölünür (global batch M'ye tam bölünmelidir).
 - Etiketler aktivasyonlarla `aux` olarak taşınır (ör. 4×128 int64 ≈ 4 KB; ihmal edilebilir).
 - Checkpoint'te tüketilen batch sayısı saklanır; devamda o kadar batch atlanır (v1 için basit ve yeterli).
@@ -325,7 +325,7 @@ WAITING_FOR_WORKERS → PLANNING → DEPLOYING → DRY_RUN → TRAINING ⇄ CHEC
 - **WAITING_FOR_WORKERS:** Kayıtları kabul eder: worker kimliği, host adı, cihaz ve bellek, sürümler, kod özeti, veri katmanı adresi. Kayıt sırasında **saat farkı** ölçülür (Cristian yöntemi: birkaç ping, en kısa gidiş-dönüş seçilir). `expected_workers` sayısına ulaşınca devam.
 - **PLANNING:** `meta` cihazda `BlockInfo` listesini çıkarır, `Partitioner` ile plan yapar, planı `plan.json` olarak yazar.
 - **DEPLOYING:** Her worker'a atamasını, komşu adreslerini ve çalışma ayarlarını gönderir; worker'lar blokları inşa edip komşulara bağlanınca `READY` der. Checkpoint'ten devam ediliyorsa yükleme bu aşamada yapılır.
-- **DRY_RUN:** İlk batch ile tam bir deneme adımı çalıştırılır: ileri, geri ve `lr = 0` ile optimizer adımı (optimizer durumlarının belleği de ölçülsün diye; `lr = 0` iken SGD/Adam/AdamW ağırlıkları değiştirmez). Ardından gradyanlar sıfırlanır, optimizer yeniden kurulur, RNG durumları ve veri okuyucu deneme öncesine döndürülür; böylece deneme adımı eğitim sonucunu etkilemez. Bellek yetersizliği (OOM) veya başka bir hata hangi stage'de olduğu belirtilerek raporlanır.
+- **DRY_RUN:** **(Aşama C'ye ertelendi; Aşama B'de koordinatör READY'den sonra doğrudan TRAINING'e geçer.)** İlk batch ile tam bir deneme adımı çalıştırılır: ileri, geri ve `lr = 0` ile optimizer adımı (optimizer durumlarının belleği de ölçülsün diye; `lr = 0` iken SGD/Adam/AdamW ağırlıkları değiştirmez). Ardından gradyanlar sıfırlanır, optimizer yeniden kurulur, RNG durumları ve veri okuyucu deneme öncesine döndürülür; böylece deneme adımı eğitim sonucunu etkilemez. Bellek yetersizliği (OOM) veya başka bir hata hangi stage'de olduğu belirtilerek raporlanır.
 - **TRAINING:** Koordinatör **her adımı yönetir**: `STEP k` → stage'ler zamanlamayı çalıştırır → (gerekirse global norm alışverişi) → `DONE k` (+ kayıp, metrikler). Adım başına bir kontrol gidiş-dönüşü (milisaniyeler) adım süresinin (saniyeler) yanında ihmal edilebilir; adım sınırında checkpoint ve durdurma kolaylaşır.
 - **CHECKPOINTING:** Her `checkpoint.every_steps` adımda; bkz. §4.9.
 
@@ -589,3 +589,20 @@ Geliştirme TDD ile yapılır (testler önce yazılır). Katmanlar hızlıdan ya
 | Kontrol katmanı | Koordinatör ↔ worker küçük JSON mesajları |
 | Veri katmanı | Worker ↔ worker tensör aktarımı |
 | Checkpoint | Eğitimin devam ettirilebilmesi için alınan kayıt |
+
+---
+
+## 12. Aşama B ile netleşen ayrıntılar (2026-10-16)
+
+- **IO modeli:** Her süreçte bir `IOThread` asyncio döngüsü çalıştırır. Windows'ta CPython'un proactor döngüsü, iptal edilen bir IO işleminin aynı anda tamamlanmasında `InvalidStateError` ile döngüden çıkabilir; `IOThread` döngüyü yeniden başlatır.
+- **Kimlik doğrulama:** Her bağlantı `challenge{nonce}` → `auth{HMAC-SHA256(token, nonce)}` → `auth_ok` ile açılır. Doğrulamadan önce ve kontrol kanalında yüklü (payload) mesaj kabul edilmez.
+- **`Transport.send`** mesajı dönmeden önce serileştirir; çağıran tensörlerini sonra değiştirebilir.
+- **Veri adresi:** Worker varsayılan olarak koordinatöre bağlandığı yerel adresi (`--advertise` ile değiştirilebilir) ve `--listen` portunu ilan eder.
+- **Kontrol mesajları:** `register`, `welcome`/`reject`, `assign`, `ready`, `step`, `step_done`, `norm`/`norm_total`, `error`, `shutdown`, `abort` (ayrıntı: Aşama B planı, Task 6).
+- **Sürüm uyumu:** Python major.minor, torch temel sürümü (`+cu126`/`+cpu` eki hariç), dmodel sürümü ve bayt sırası aynı olmalı. Kod özeti satır sonları normalize edilerek hesaplanır (Windows ve Linux kopyaları eşleşir).
+- **Kurulu komut:** `dmodel` çalışma klasörünü `sys.path`'e ekler (`python -m dmodel` ile aynı).
+- **Yapılandırma eklemeleri:** `training.weight_decay`, `training.lr_schedule` (`constant` | `cosine`), `training.warmup_steps`, `training.recv_timeout`. `[checkpoint]` ve `[metrics]` bölümleri Aşama C'de eklenecek.
+- **Sonuç klasörü (B):** `plan.json` ve `metrics.jsonl` (`step`, `loss`, `step_time_s`). Kalan içerik (§4.10) Aşama C'de.
+- **Hata tespiti (B):** Worker hatası (`error`) ve bağlantı kopması anında tüm çalıştırmayı durdurur. Asılı ama bağlı worker'ı yakalayan kalp atışı Aşama C'de.
+- **Docker:** Temel Compose kurulumu (koordinatör + 3 worker) Aşama B'de. `tc netem` ile ağ koşulu taklidi Aşama C'de.
+- **Gözlem (ölçüm):** Aynı yapılandırmayla Windows'ta 3 süreçli `launch-local` (1 thread) ile Docker'daki 3 Linux konteyneri (2 thread) 30 adımda neredeyse aynı kayıp eğrisini verdi: 7/30 adımda bit bit aynı, en büyük fark 1.2e-7 (float32 yuvarlaması) ve fark büyümedi. Bit bit eşitlik garantisi yalnızca aynı platform ve aynı thread sayısı için geçerlidir.
