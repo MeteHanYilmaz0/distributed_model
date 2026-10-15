@@ -1,0 +1,30 @@
+# Train the tiny example model on 3 workers.
+#   on one computer:  dmodel launch-local --config examples/tiny_gpt/run.toml
+#   on a LAN:         dmodel coordinator --config examples/tiny_gpt/run.toml --bind 0.0.0.0:29500
+#                     dmodel worker --coordinator <coordinator-ip>:29500     (on each machine)
+
+[run]
+name = "tiny-gpt"
+seed = 0
+steps = 30
+output_dir = "runs"
+
+[model]
+spec = "examples.tiny_gpt.model:spec"
+config = { n_layers = 4, d_model = 64, n_heads = 4, vocab = 64, seq_len = 32 }
+
+[data]
+fn = "examples.tiny_gpt.data:batches"
+
+[training]
+global_batch = 16
+micro_batches = 4
+schedule = "1f1b"
+optimizer = "adamw"
+lr = 3e-3
+lr_schedule = "cosine"
+warmup_steps = 3
+
+[cluster]
+expected_workers = 3
+coordinator = "127.0.0.1:29500"
