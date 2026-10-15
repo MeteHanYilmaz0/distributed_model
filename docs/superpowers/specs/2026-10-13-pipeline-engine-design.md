@@ -595,14 +595,17 @@ Geliştirme TDD ile yapılır (testler önce yazılır). Katmanlar hızlıdan ya
 ## 12. Aşama B ile netleşen ayrıntılar (2026-10-16)
 
 - **IO modeli:** Her süreçte bir `IOThread` asyncio döngüsü çalıştırır. Windows'ta CPython'un proactor döngüsü, iptal edilen bir IO işleminin aynı anda tamamlanmasında `InvalidStateError` ile döngüden çıkabilir; `IOThread` döngüyü yeniden başlatır.
-- **Kimlik doğrulama:** Her bağlantı `challenge{nonce}` → `auth{HMAC-SHA256(token, nonce)}` → `auth_ok` ile açılır. Doğrulamadan önce ve kontrol kanalında yüklü (payload) mesaj kabul edilmez.
+- **Kimlik doğrulama (karşılıklı):** Her bağlantı `challenge{nonce_s}` → `auth{mac: HMAC(token, "dmodel-client:"+nonce_s), nonce: nonce_c}` → `auth_ok{mac: HMAC(token, "dmodel-server:"+nonce_c)}` ile açılır; böylece worker da karşısındakinin token'ı bildiğini doğrular (token, worker'lara hangi kodun içe aktarılacağını söyleme yetkisi verir). Doğrulamadan önce ve kontrol kanalında yüklü (payload) mesaj kabul edilmez; doğrulamayı geçemeyen her bağlantı (ör. bir HTTP isteği) yalnızca kapatılır, çalıştırmayı etkilemez.
 - **`Transport.send`** mesajı dönmeden önce serileştirir; çağıran tensörlerini sonra değiştirebilir.
 - **Veri adresi:** Worker varsayılan olarak koordinatöre bağlandığı yerel adresi (`--advertise` ile değiştirilebilir) ve `--listen` portunu ilan eder.
 - **Kontrol mesajları:** `register`, `welcome`/`reject`, `assign`, `ready`, `step`, `step_done`, `norm`/`norm_total`, `error`, `shutdown`, `abort` (ayrıntı: Aşama B planı, Task 6).
-- **Sürüm uyumu:** Python major.minor, torch temel sürümü (`+cu126`/`+cpu` eki hariç), dmodel sürümü ve bayt sırası aynı olmalı. Kod özeti satır sonları normalize edilerek hesaplanır (Windows ve Linux kopyaları eşleşir).
+- **Sürüm uyumu:** Python major.minor, torch temel sürümü (`+cu126`/`+cpu` eki hariç), dmodel sürümü ile dmodel kaynak kodunun parmak izi (`0.1.0+<12 hex>`) ve bayt sırası aynı olmalı; kayıt sırasında kontrol edilir.
+- **Kod özeti:** `model.spec` ve `data.fn` modüllerinin ait olduğu en üst paketin bütün `.py` dosyaları üzerinden, satır sonları normalize edilerek hesaplanır (Windows ve Linux kopyaları eşleşir; çok dosyalı modellerde yardımcı modüller de kapsanır). Koordinatör özeti `assign` ile gönderir; worker kendi kopyasıyla karşılaştırır ve farkta eğitim başlamadan çalıştırma durur.
+- **Erken kontrol:** Koordinatör dinlemeye başlamadan önce modeli (`meta`), bağlı ağırlıkları, `data.fn`'i ve bölme planını (yer tutucu worker adlarıyla) kontrol eder; hatalı bir yapılandırma hiçbir worker bağlanmadan bildirilir.
 - **Kurulu komut:** `dmodel` çalışma klasörünü `sys.path`'e ekler (`python -m dmodel` ile aynı).
 - **Yapılandırma eklemeleri:** `training.weight_decay`, `training.lr_schedule` (`constant` | `cosine`), `training.warmup_steps`, `training.recv_timeout`. `[checkpoint]` ve `[metrics]` bölümleri Aşama C'de eklenecek.
 - **Sonuç klasörü (B):** `plan.json` ve `metrics.jsonl` (`step`, `loss`, `step_time_s`). Kalan içerik (§4.10) Aşama C'de.
-- **Hata tespiti (B):** Worker hatası (`error`) ve bağlantı kopması anında tüm çalıştırmayı durdurur. Asılı ama bağlı worker'ı yakalayan kalp atışı Aşama C'de.
+- **Hata tespiti (B):** Worker hatası (`error`) ve bağlantı kopması anında tüm çalıştırmayı durdurur. Eğitim başlamadan ayrılan worker'ın adı ve yeri boşaltılır (yeniden bağlanabilir). Asılı ama bağlı worker'ı yakalayan kalp atışı Aşama C'de.
+- **Loopback kuralı:** Bir kısmı loopback (`127.0.0.1`/`localhost`), bir kısmı LAN adresi ilan eden worker'larla çalıştırma eğitimden önce durdurulur ve `--advertise` önerilir.
 - **Docker:** Temel Compose kurulumu (koordinatör + 3 worker) Aşama B'de. `tc netem` ile ağ koşulu taklidi Aşama C'de.
 - **Gözlem (ölçüm):** Aynı yapılandırmayla Windows'ta 3 süreçli `launch-local` (1 thread) ile Docker'daki 3 Linux konteyneri (2 thread) 30 adımda neredeyse aynı kayıp eğrisini verdi: 7/30 adımda bit bit aynı, en büyük fark 1.2e-7 (float32 yuvarlaması) ve fark büyümedi. Bit bit eşitlik garantisi yalnızca aynı platform ve aynı thread sayısı için geçerlidir.

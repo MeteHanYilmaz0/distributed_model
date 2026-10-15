@@ -6,6 +6,7 @@ the coordinator compares source hashes so mismatched copies are caught before tr
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib
 import inspect
@@ -35,15 +36,41 @@ def load_object(path: str) -> Any:
     return obj
 
 
-def source_hash(path: str) -> str:
-    """SHA-256 of the source file of the module named in "package.module:attr", with line
-    endings normalised so Windows and Linux checkouts of the same file agree."""
-    module = importlib.import_module(path.partition(":")[0])
-    source = inspect.getsourcefile(module)
+def _module_tree(module: Any) -> list[tuple[str, Path]]:
+    """Every .py file of the top-level package that module belongs to (any of them can be
+    imported by the model code), or the single file of a top-level module."""
+    top = sys.modules[module.__name__.partition(".")[0]]
+    roots = [Path(r) for r in getattr(top, "__path__", [])]
+    if roots:
+        return [
+            (f.relative_to(root).as_posix(), f)
+            for root in roots
+            for f in root.rglob("*.py")
+            if "__pycache__" not in f.parts
+        ]
+    source = inspect.getsourcefile(top)
     if source is None:
-        raise ValueError(f"cannot find the source file of {module.__name__!r}")
-    data = Path(source).read_bytes().replace(b"\r\n", b"\n")
-    return hashlib.sha256(data).hexdigest()
+        raise ValueError(f"cannot find the source file of {top.__name__!r}")
+    return [("<module>", Path(source))]
+
+
+def _tree_hash(entries: list[tuple[str, Path]]) -> str:
+    digest = hashlib.sha256()
+    for rel, path in sorted(entries):
+        digest.update(rel.encode("utf-8") + b"\x00")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\x00")
+    return digest.hexdigest()
+
+
+def source_hash(path: str) -> str:
+    """SHA-256 over the sources of the package that "package.module:attr" lives in, with line
+    endings normalised so Windows and Linux checkouts of the same code agree."""
+    return _tree_hash(_module_tree(importlib.import_module(path.partition(":")[0])))
+
+
+@functools.lru_cache(maxsize=1)
+def _dmodel_fingerprint() -> str:
+    return _tree_hash(_module_tree(sys.modules[__package__]))[:12]
 
 
 def runtime_versions() -> dict[str, str]:
@@ -51,7 +78,7 @@ def runtime_versions() -> dict[str, str]:
     return {
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
         "torch": torch.__version__.split("+")[0],  # 2.14.1+cu126 and 2.14.1+cpu are compatible
-        "dmodel": __version__,
+        "dmodel": f"{__version__}+{_dmodel_fingerprint()}",  # two dev checkouts of 0.1.0 can differ
         "byteorder": sys.byteorder,
     }
 

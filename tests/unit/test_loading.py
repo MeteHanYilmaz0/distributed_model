@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -44,3 +46,29 @@ def test_version_mismatch_describes_differences():
     assert version_mismatch(mine, dict(mine)) is None
     assert "torch: coordinator" in version_mismatch(mine, {**mine, "torch": "0.1"})
     assert version_mismatch(mine, None) == "worker sent no version information"
+
+
+def _write_package(root, name, layers_source, eol=b"\n"):
+    pkg = root / name
+    pkg.mkdir()
+    (pkg / "__init__.py").write_bytes(b"")
+    (pkg / "model.py").write_bytes(b"from . import layers" + eol + b"x = layers.y" + eol)
+    (pkg / "layers.py").write_bytes(layers_source.replace(b"\n", eol))
+
+
+def test_source_hash_covers_every_module_of_the_package(tmp_path, monkeypatch):
+    # A model split over several files must not train silently differently on two machines
+    # just because a helper module differs.
+    monkeypatch.syspath_prepend(str(tmp_path))
+    _write_package(tmp_path, "pkg_same_a", b"y = 1\n")
+    _write_package(tmp_path, "pkg_same_b", b"y = 1\n", eol=b"\r\n")
+    _write_package(tmp_path, "pkg_other", b"y = 2\n")
+    reference = source_hash("pkg_same_a.model:x")
+    assert reference == source_hash("pkg_same_b.model:x")
+    assert reference != source_hash("pkg_other.model:x")
+
+
+def test_dmodel_version_carries_a_fingerprint_of_its_source():
+    from dmodel import __version__
+
+    assert re.fullmatch(re.escape(__version__) + r"\+[0-9a-f]{12}", runtime_versions()["dmodel"])
