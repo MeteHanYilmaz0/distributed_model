@@ -48,7 +48,10 @@ class TcpTransport:
 
     async def _handle_incoming(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            await server_handshake(reader, writer, self._token, self._handshake_timeout)
+            try:
+                await server_handshake(reader, writer, self._token, self._handshake_timeout)
+            except Exception:  # noqa: BLE001 - before authentication anyone is a stranger: just drop them
+                return
             while True:
                 msg = await read_message(reader, max_payload_bytes=self._max_payload)
                 self._mailbox.put(message_key(msg), msg)

@@ -31,8 +31,9 @@ async def server_handshake(
     await write_message(writer, Message({"type": "challenge", "nonce": nonce}))
     reply = await asyncio.wait_for(read_message(reader, max_payload_bytes=0), timeout)
     mac = reply.header.get("mac")
+    # Compare bytes: compare_digest raises TypeError for non-ASCII str, which a stranger controls.
     if reply.header.get("type") != "auth" or not isinstance(mac, str) or not hmac.compare_digest(
-        mac, compute_mac(token, nonce)
+        mac.encode("utf-8"), compute_mac(token, nonce).encode("ascii")
     ):
         await write_message(writer, Message({"type": "auth_failed"}))
         raise AuthError("peer sent a wrong token")

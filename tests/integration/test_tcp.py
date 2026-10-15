@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import socket
 
 import pytest
@@ -6,6 +7,7 @@ import torch
 
 from dmodel.transport import IOThread, MailboxClosed, Message, TcpTransport
 from dmodel.transport.auth import client_handshake
+from dmodel.transport.stream import read_message, write_message
 
 
 @pytest.fixture
@@ -88,3 +90,41 @@ def test_corrupt_bytes_from_an_authenticated_peer_close_the_mailbox(io):
     io.run(send_garbage(), timeout=10)
     with pytest.raises(MailboxClosed, match="bad message"):
         b.mailbox.get(("k",), timeout=5)
+
+
+def _raw_connect(io, port):
+    async def connect():
+        return await asyncio.open_connection("127.0.0.1", port)
+
+    return io.run(connect(), timeout=5)
+
+
+def test_unauthenticated_garbage_does_not_close_the_mailbox(io):
+    # A port scanner or a browser hitting a worker's data port must not kill the training run.
+    a, b, port = _pair(io)
+    reader, writer = _raw_connect(io, port)
+
+    async def probe():
+        await read_message(reader, max_payload_bytes=0)  # the challenge
+        writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        await writer.drain()
+        with contextlib.suppress(ConnectionError, asyncio.IncompleteReadError):
+            await reader.read()  # wait until the server drops us
+        writer.close()
+
+    io.run(probe(), timeout=10)
+    a.connect("b", "127.0.0.1", port)
+    a.send("b", Message({"key": ["k"]}, tensors=[torch.ones(1)]))
+    assert torch.equal(b.mailbox.get(("k",), timeout=5).tensors[0], torch.ones(1))
+
+
+def test_a_non_ascii_mac_is_rejected_like_any_wrong_token(io):
+    _, b, port = _pair(io)
+    reader, writer = _raw_connect(io, port)
+
+    async def bad_auth():
+        await read_message(reader, max_payload_bytes=0)
+        await write_message(writer, Message({"type": "auth", "mac": "\u00e9" * 64, "nonce": "00"}))
+        return (await read_message(reader, max_payload_bytes=0)).header
+
+    assert io.run(bad_auth(), timeout=10)["type"] == "auth_failed"
