@@ -3,11 +3,14 @@
 #   export DMODEL_TOKEN=<any shared secret>
 #   docker compose -f docker/docker-compose.yml up --build --abort-on-container-exit --exit-code-from coordinator
 #
-# Metrics land in ./runs on the host.
+# Metrics land in ./runs and checkpoints (if [checkpoint] every_steps > 0) in ./checkpoints on the host.
 
 x-worker: &worker
   image: dmodel:dev
+  init: true  # a tiny init as PID 1 forwards SIGTERM, so `docker compose stop` is immediate
   depends_on: [coordinator]
+  volumes:
+    - ../checkpoints:/app/checkpoints  # workers write their blocks of a checkpoint here
   environment:
     DMODEL_TOKEN: ${DMODEL_TOKEN:?set DMODEL_TOKEN to a shared secret}
 
@@ -17,11 +20,13 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     image: dmodel:dev
+    init: true
     command: ["dmodel", "coordinator", "--config", "examples/tiny_gpt/run.toml", "--bind", "0.0.0.0:29500"]
     environment:
       DMODEL_TOKEN: ${DMODEL_TOKEN:?set DMODEL_TOKEN to a shared secret}
     volumes:
       - ../runs:/app/runs
+      - ../checkpoints:/app/checkpoints
 
   worker-1:
     <<: *worker

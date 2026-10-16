@@ -24,3 +24,5 @@ testpaths = ["tests"]
 pythonpath = ["."]
 timeout = 120
 addopts = "-ra"
+# An exception in a background thread (e.g. the IO loop) must fail the test, locally and in CI.
+filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]

@@ -183,7 +183,7 @@ Tek süreçli referans eğitim de **aynı yardımcı fonksiyonla** (blok başın
 - Grup üyeleri aynı stage'deyse: parametreler aynı `nn.Parameter` nesnesine bağlanır.
 - Farklı stage'lerdeyse: (1) başlangıçta en küçük blok indeksine sahip stage değeri diğerlerine gönderir; (2) her adımda optimizer adımından önce ilgili stage'ler gradyanlarını veri katmanı üzerinden karşılıklı gönderip stage sırasıyla toplar. Gradyanı olmayan kopya boş mesaj gönderir ve toplama katılmaz; hiçbir kopyada gradyan yoksa gradyan `None` kalır (tek süreçteki ortak parametreyle aynı; ör. LoRA'da dondurulmuş bağlı embedding'e sahte sıfır gradyan verilmez). Böylece kopyalar her zaman eşit kalır.
 
-**Kod dağıtımı:** Model kodu ağdan gönderilmez. Kullanıcının modül dosyası her makinede bulunmalıdır (ör. aynı repo klonlanır). Kayıt sırasında modül dosyasının SHA-256 özeti, `dmodel`, `torch` ve Python (major.minor) sürümleri karşılaştırılır; uyuşmazlık kaydı reddeder.
+**Kod dağıtımı:** Model kodu ağdan gönderilmez. Kullanıcının modül dosyası her makinede bulunmalıdır (ör. aynı repo klonlanır). Kayıt sırasında sürümler (Python major.minor, torch, dmodel + kaynak parmak izi, bayt sırası) karşılaştırılır; uyuşmazlık kaydı reddeder. Kod özeti (§12) `assign` ile gönderilir; worker kendi kopyasıyla karşılaştırır ve fark varsa eğitim başlamadan çalıştırma durur.
 
 ### 4.2 Bölme planı (`partition`)
 
@@ -325,7 +325,7 @@ WAITING_FOR_WORKERS → PLANNING → DEPLOYING → DRY_RUN → TRAINING ⇄ CHEC
 - **WAITING_FOR_WORKERS:** Kayıtları kabul eder: worker kimliği, host adı, cihaz ve bellek, sürümler, kod özeti, veri katmanı adresi. Kayıt sırasında **saat farkı** ölçülür (Cristian yöntemi: birkaç ping, en kısa gidiş-dönüş seçilir). `expected_workers` sayısına ulaşınca devam.
 - **PLANNING:** `meta` cihazda `BlockInfo` listesini çıkarır, `Partitioner` ile plan yapar, planı `plan.json` olarak yazar.
 - **DEPLOYING:** Her worker'a atamasını, komşu adreslerini ve çalışma ayarlarını gönderir; worker'lar blokları inşa edip komşulara bağlanınca `READY` der. Checkpoint'ten devam ediliyorsa yükleme bu aşamada yapılır.
-- **DRY_RUN:** **(Aşama C'ye ertelendi; Aşama B'de koordinatör READY'den sonra doğrudan TRAINING'e geçer.)** İlk batch ile tam bir deneme adımı çalıştırılır: ileri, geri ve `lr = 0` ile optimizer adımı (optimizer durumlarının belleği de ölçülsün diye; `lr = 0` iken SGD/Adam/AdamW ağırlıkları değiştirmez). Ardından gradyanlar sıfırlanır, optimizer yeniden kurulur, RNG durumları ve veri okuyucu deneme öncesine döndürülür; böylece deneme adımı eğitim sonucunu etkilemez. Bellek yetersizliği (OOM) veya başka bir hata hangi stage'de olduğu belirtilerek raporlanır.
+- **DRY_RUN:** **(Aşama C1'de uygulandı; ayrıntı §13.)** İlk batch ile tam bir deneme adımı çalıştırılır: ileri, geri ve `lr = 0` ile optimizer adımı (optimizer durumlarının belleği de ölçülsün diye; `lr = 0` iken SGD/Adam/AdamW ağırlıkları değiştirmez). Ardından gradyanlar sıfırlanır, optimizer yeniden kurulur, RNG durumları ve veri okuyucu deneme öncesine döndürülür; böylece deneme adımı eğitim sonucunu etkilemez. Bellek yetersizliği (OOM) veya başka bir hata hangi stage'de olduğu belirtilerek raporlanır.
 - **TRAINING:** Koordinatör **her adımı yönetir**: `STEP k` → stage'ler zamanlamayı çalıştırır → (gerekirse global norm alışverişi) → `DONE k` (+ kayıp, metrikler). Adım başına bir kontrol gidiş-dönüşü (milisaniyeler) adım süresinin (saniyeler) yanında ihmal edilebilir; adım sınırında checkpoint ve durdurma kolaylaşır.
 - **CHECKPOINTING:** Her `checkpoint.every_steps` adımda; bkz. §4.9.
 
@@ -476,7 +476,7 @@ Komutlar:
 | Koordinatör çöktü | Worker'lar kontrol bağlantısının koptuğunu görür | Worker'lar kendini kapatır |
 | Bellek yetersiz (OOM) | DRY_RUN adımında | Hangi stage'de olduğu + yeniden bölme önerisi ile durur |
 | Yanlış token | El sıkışmada HMAC uyuşmazlığı | Bağlantı reddedilir, logda belirtilir |
-| Sürüm / kod uyuşmazlığı | Kayıt sırasında özet ve sürüm kontrolü | Kayıt reddedilir; farkın ne olduğu söylenir |
+| Sürüm / kod uyuşmazlığı | Sürüm: kayıtta; kod özeti: worker `assign`'da | Sürümde kayıt reddedilir; kodda eğitim başlamadan durulur; farkın ne olduğu söylenir |
 | Komşuya bağlanılamıyor | DEPLOYING sırasında bağlantı hatası | Durur; adres/port ve güvenlik duvarı (firewall) ipucu verir |
 
 Devam: `dmodel coordinator --config run.toml --resume checkpoints/<run_id>/step_000050`.
@@ -594,7 +594,7 @@ Geliştirme TDD ile yapılır (testler önce yazılır). Katmanlar hızlıdan ya
 
 ## 12. Aşama B ile netleşen ayrıntılar (2026-10-16)
 
-- **IO modeli:** Her süreçte bir `IOThread` asyncio döngüsü çalıştırır. Windows'ta CPython'un proactor döngüsü, iptal edilen bir IO işleminin aynı anda tamamlanmasında `InvalidStateError` ile döngüden çıkabilir; `IOThread` döngüyü yeniden başlatır.
+- **IO modeli:** Worker'larda bir `IOThread` asyncio döngüsü çalıştırır; koordinatör asyncio'yu ana thread'inde çalıştırır (aşağıdaki proactor yarışı koordinatörde yakalanmaz; yeniden üretilemedi). Windows'ta CPython'un proactor döngüsü, iptal edilen bir IO işleminin aynı anda tamamlanmasında `InvalidStateError` ile döngüden çıkabilir; `IOThread` döngüyü yeniden başlatır.
 - **Kimlik doğrulama (karşılıklı):** Her bağlantı `challenge{nonce_s}` → `auth{mac: HMAC(token, "dmodel-client:"+nonce_s), nonce: nonce_c}` → `auth_ok{mac: HMAC(token, "dmodel-server:"+nonce_c)}` ile açılır; böylece worker da karşısındakinin token'ı bildiğini doğrular (token, worker'lara hangi kodun içe aktarılacağını söyleme yetkisi verir). Doğrulamadan önce ve kontrol kanalında yüklü (payload) mesaj kabul edilmez; doğrulamayı geçemeyen her bağlantı (ör. bir HTTP isteği) yalnızca kapatılır, çalıştırmayı etkilemez.
 - **`Transport.send`** mesajı dönmeden önce serileştirir; çağıran tensörlerini sonra değiştirebilir.
 - **Veri adresi:** Worker varsayılan olarak koordinatöre bağlandığı yerel adresi (`--advertise` ile değiştirilebilir) ve `--listen` portunu ilan eder.
@@ -609,3 +609,14 @@ Geliştirme TDD ile yapılır (testler önce yazılır). Katmanlar hızlıdan ya
 - **Loopback kuralı:** Bir kısmı loopback (`127.0.0.1`/`localhost`), bir kısmı LAN adresi ilan eden worker'larla çalıştırma eğitimden önce durdurulur ve `--advertise` önerilir.
 - **Docker:** Temel Compose kurulumu (koordinatör + 3 worker) Aşama B'de. `tc netem` ile ağ koşulu taklidi Aşama C'de.
 - **Gözlem (ölçüm):** Aynı yapılandırmayla Windows'ta 3 süreçli `launch-local` (1 thread) ile Docker'daki 3 Linux konteyneri (2 thread) 30 adımda neredeyse aynı kayıp eğrisini verdi: 7/30 adımda bit bit aynı, en büyük fark 1.2e-7 (float32 yuvarlaması) ve fark büyümedi. Bit bit eşitlik garantisi yalnızca aynı platform ve aynı thread sayısı için geçerlidir.
+
+---
+
+## 13. Aşama C1 ile netleşen ayrıntılar (2026-10-16)
+
+- **Deneme adımı (§4.7):** `READY`'den sonra koordinatör `dry_run` gönderir; her stage adım numarası `-1` ile, öğrenme oranı 0 iken tam bir adım atar, ardından optimizer ve zamanlayıcı durumunu, tamponları (ör. BatchNorm istatistikleri), RNG'yi ve gradyanları geri yükler; `dry_run_done{peak_memory_bytes}` ile CUDA tepe belleğini bildirir. Bellek yetersizliği "stage S ran out of memory during the dry run …" ve öneriyle bildirilir. Stage 0 deneme için ayrı bir veri yineleyicisi kullanır; eğitim yine ilk batch'ten başlar.
+- **Kalp atışı (§6):** `cluster.heartbeat_timeout` (varsayılan 10 sn); worker'ın IO thread'i `timeout/4` aralıkla `heartbeat` gönderir (hesaplama sürerken de). Koordinatör bu süre boyunca hiçbir şey duymadığı worker'ı kayıp sayar: eğitim sırasında çalıştırma durur, eğitimden önce ad ve yer boşaltılır.
+- **Checkpoint (§4.9):** Kontrol mesajları `save`/`saved`, `load`/`loaded`. Blok başına `block_<i>.safetensors` (ağırlık + tampon) ve `block_<i>.optim.safetensors` (optimizer durumu, `"<param>::<anahtar>"`); stage başına `stage_<s>.rng.safetensors` (pickle yerine safetensors). Zamanlayıcı durumu (JSON) manifestte. Manifest en son ve atomik (`.tmp` + `os.replace`) yazılır. Devam: aynı model ve blok sayısı, `completed_steps < run.steps` şartı; farklı planla da yüklenir; RNG yalnızca stage aynı blokları tutuyorsa geri yüklenir; stage 0 veri akışında tamamlanan adım kadar batch atlar. Ölçüm: Linux konteynerlerinde kaydedilen checkpoint Windows'ta `launch-local` ile sürdürüldü.
+- **Kimlik doğrulama öncesi sınırlar:** Başlık en fazla 4096 bayt; aynı anda en fazla 32 doğrulanmamış bağlantı.
+- **GPU:** GPU'lu worker'larda PyTorch'un "no current CUDA context" uyarısı susturulur (autograd'ın CUDA thread'indeki ilk işlem cuBLAS olduğunda çıkan zararsız uyarı). Ölçüm: 3 worker aynı GPU'yu paylaşarak eğitildi; GPU'da kaydedilen checkpoint GPU'da bit bit aynı, CPU'da ≤1.2e-7 farkla sürdürüldü; CPU checkpoint'i GPU'da ≤2.4e-7 farkla sürdürüldü.
+- **Küçük düzeltmeler:** Sonuç klasörü adları çakışmaz (`-2`, `-3` eki); veri bitince açık mesaj; `launch-local --workers` en az 1; dolu port/yanlış host traceback'siz bildirilir; Docker'da `init: true` (durdurma ~1.7 sn) ve `checkpoints/` bağlaması; thread istisnaları pytest'te (CI dahil) hata.

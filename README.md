@@ -2,11 +2,11 @@
 
 Pipeline-parallel training for a few ordinary computers on the same LAN: a model is split into
 consecutive blocks, each machine trains its own blocks, and activations/gradients flow between them
-over authenticated TCP. Results are bit-for-bit identical to single-process training with the same
-micro-batches (CPU, fp32).
+over authenticated TCP. On the same platform and thread count, results are bit-for-bit identical to
+single-process training with the same micro-batches (CPU, fp32).
 
-Status: core engine, networking and orchestration work; checkpoints and metrics/trace are next.
-Design: `docs/superpowers/specs/`.
+Status: core engine, networking, orchestration, checkpoints and failure detection work; detailed
+metrics/trace are next. Design: `docs/superpowers/specs/`.
 
 ## Install
 
@@ -36,12 +36,31 @@ On each worker machine (unique names; allow the ports through the firewall):
 
     dmodel worker --coordinator <coordinator-ip>:29500 --name pc-1 --listen 0.0.0.0:29501
 
+The token lets the coordinator tell workers which code to import: treat it like a password.
+Before training, a dry run with learning rate 0 surfaces out-of-memory errors; workers send
+heartbeats, so a machine that vanishes stops the run within `cluster.heartbeat_timeout` seconds.
+
 ## Docker: three Linux workers on one computer
 
     export DMODEL_TOKEN=<shared secret>
     docker compose -f docker/docker-compose.yml up --build --abort-on-container-exit --exit-code-from coordinator
 
 Metrics are written to `runs/<name>-<time>/metrics.jsonl`.
+
+## Checkpoints and resuming
+
+Add to the run configuration:
+
+    [checkpoint]
+    every_steps = 50        # and after the last step
+    dir = "checkpoints"
+
+Each worker writes its own blocks to `<dir>/<run>/step_<N>/` on its own disk; the coordinator
+writes `manifest.json` last. To resume on other machines, gather the folders into one place
+first. A run can continue with a different number of workers:
+
+    dmodel launch-local --config run.toml --resume checkpoints/<run>/step_000050
+    dmodel coordinator --config run.toml --resume checkpoints/<run>/step_000050
 
 ## Your own model
 
