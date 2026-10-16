@@ -28,7 +28,8 @@ def test_example_config_loads_with_defaults_filled_in():
     cfg = load_config(EXAMPLE)
     assert cfg.run.name == "tiny-gpt" and cfg.cluster.expected_workers == 3
     assert cfg.training.schedule == "1f1b" and cfg.partition.strategy == "equal_params"
-    assert cfg.cluster.token_env == "DMODEL_TOKEN"
+    assert cfg.cluster.token_env == "DMODEL_TOKEN" and cfg.cluster.heartbeat_timeout == 10.0
+    assert cfg.checkpoint.every_steps == 0 and cfg.checkpoint.dir == "checkpoints"
 
 
 def test_to_dict_from_dict_round_trip():
@@ -58,6 +59,12 @@ def test_integer_learning_rate_is_accepted_as_float():
         (with_("partition.worker_order", ["a"]), "exactly cluster.expected_workers"),
         (with_("cluster.coordinator", "localhost"), "host:port"),
         (with_("model.spec", "examples.tiny_gpt.model.spec"), "package.module:attribute"),
+        (with_("training.lr", float("nan")), "finite"),
+        (with_("training.recv_timeout", float("inf")), "finite"),
+        (with_("partition.worker_order", ["a", "a"]), "more than once"),
+        (with_("partition.boundaries", [0, 2, 6]), "only apply to"),
+        (with_("cluster.heartbeat_timeout", 0.0), "heartbeat_timeout"),
+        (with_("checkpoint.every_steps", -1), "every_steps"),
     ],
 )
 def test_invalid_configs_are_rejected_with_a_clear_message(data, message):
