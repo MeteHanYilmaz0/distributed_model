@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import traceback
+import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,11 @@ def run_worker(opts: WorkerOptions, log: Callable[[str], None] = print) -> None:
     WorkerAborted, or the exception that broke the stage (after reporting it)."""
     if opts.threads:
         torch.set_num_threads(opts.threads)
+    if torch.device(opts.device).type == "cuda":
+        # Autograd runs CUDA backward ops on a thread of its own. When the first op there is a
+        # cuBLAS call (a stage whose backward starts at a Linear layer), PyTorch warns that the
+        # thread has no current CUDA context and then sets the primary context itself. Harmless.
+        warnings.filterwarnings("ignore", message="Attempting to run cuBLAS, but there was no current CUDA context")
     io = IOThread()
     transport = TcpTransport(io, opts.token)
     control = ControlClient(io, opts.token)

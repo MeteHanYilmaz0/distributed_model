@@ -4,6 +4,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+import torch
+
 
 def _dmodel(*args, env=None, timeout=180):
     return subprocess.run(
@@ -87,3 +90,14 @@ def test_launch_local_resumes_from_a_checkpoint(tmp_path):
     result = _dmodel("launch-local", "--config", str(longer), "--workers", "2", "--threads", "1", "--resume", str(saved))
     assert result.returncode == 0, result.stderr
     assert "resumed from" in result.stdout and "step 4/4" in result.stdout and "step 1/4" not in result.stdout
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_gpu_workers_train_without_cuda_context_warnings(tmp_path):
+    config = tmp_path / "run.toml"
+    text = Path("examples/tiny_gpt/run.toml").read_text()
+    config.write_text(text.replace("steps = 30", "steps = 2").replace('output_dir = "runs"', f'output_dir = "{tmp_path.as_posix()}"'))
+    result = _dmodel("launch-local", "--config", str(config), "--workers", "2", "--threads", "1", "--device", "cuda:0")
+    assert result.returncode == 0, result.stderr
+    assert "peaked at" in result.stdout  # the dry run measured CUDA memory
+    assert "no current CUDA context" not in result.stderr
