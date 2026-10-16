@@ -40,3 +40,13 @@ class _OutOfMemory(TinyGPTSpec):
 
 def oom_spec(cfg):
     return _OutOfMemory(cfg)
+
+
+class _VerySlow(TinyGPTSpec):
+    def loss(self, logits, labels):
+        time.sleep(1.5)  # longer than the heartbeat timeout used by the test
+        return super().loss(logits, labels)
+
+
+def very_slow_spec(cfg):
+    return _VerySlow(cfg)

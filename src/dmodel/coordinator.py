@@ -91,6 +91,9 @@ class Coordinator:
         self._events: asyncio.Queue[tuple[str, Message | None]] = asyncio.Queue()
         self._all_registered = asyncio.Event()
         self._server: asyncio.base_events.Server | None = None
+        self._last_seen: dict[str, float] = {}
+        self._silent: set[str] = set()
+        self._watchdog: asyncio.Task | None = None
 
     @property
     def expected(self) -> int:
@@ -102,8 +105,21 @@ class Coordinator:
         self._prepare()
         self._server = await asyncio.start_server(self._on_connect, self._host, self._port)
         port = self._server.sockets[0].getsockname()[1]
+        self._watchdog = asyncio.get_running_loop().create_task(self._watch_heartbeats())
         self._log(f"coordinator listening on {self._host}:{port}, waiting for {self.expected} workers")
         return port
+
+    async def _watch_heartbeats(self) -> None:
+        """A machine that loses power or network sends no TCP FIN; missing messages reveal it."""
+        timeout = self.cfg.cluster.heartbeat_timeout
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(timeout / 4)
+            now = loop.time()
+            for name, worker in list(self._workers.items()):
+                if name not in self._silent and now - self._last_seen.get(name, now) > timeout:
+                    self._silent.add(name)
+                    worker.writer.close()  # its reader loop ends and reports the loss
 
     def _prepare(self) -> None:
         cfg = self.cfg
@@ -123,6 +139,8 @@ class Coordinator:
         return ManualPartitioner(p.boundaries) if p.strategy == "manual" else EqualParamsPartitioner()
 
     async def close(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.cancel()
         if self._server is not None:
             self._server.close()
         for w in self._workers.values():
@@ -151,12 +169,17 @@ class Coordinator:
             host, port = msg.header["data_addr"]
             device = str(msg.header.get("device", "?"))
             self._workers[name] = _Worker(name, writer, (host, port), device)
-            await write_message(writer, Message({"type": "welcome"}))
+            self._last_seen[name] = asyncio.get_running_loop().time()
+            interval = self.cfg.cluster.heartbeat_timeout / 4
+            await write_message(writer, Message({"type": "welcome", "heartbeat_interval": interval}))
             self._log(f"worker {name} registered ({len(self._workers)}/{self.expected}), data {host}:{port}, {device}")
             if len(self._workers) == self.expected:
                 self._all_registered.set()
             while True:
-                await self._events.put((name, await read_message(reader, max_payload_bytes=0)))
+                msg = await read_message(reader, max_payload_bytes=0)
+                self._last_seen[name] = asyncio.get_running_loop().time()
+                if msg.header.get("type") != "heartbeat":
+                    await self._events.put((name, msg))
         except AuthError:
             self._log("rejected a connection with a wrong token")
         except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, FramingError):
@@ -166,9 +189,12 @@ class Coordinator:
                 if self._all_registered.is_set():
                     await self._events.put((name, None))  # None = disconnected
                 else:
-                    # Left while we were still waiting for the others: free its name and its slot.
+                    # Gone while we were still waiting for the others: free its name and its slot.
                     del self._workers[name]
-                    self._log(f"worker {name} left before the run started")
+                    self._last_seen.pop(name, None)
+                    why = "stopped responding" if name in self._silent else "left"
+                    self._silent.discard(name)
+                    self._log(f"worker {name} {why} before the run started")
             writer.close()
 
     def _registration_problem(self, h: dict[str, Any]) -> str | None:
@@ -267,6 +293,9 @@ class Coordinator:
     async def _next_event(self, phase: str) -> tuple[str, Message]:
         name, msg = await self._events.get()
         if msg is None:
+            if name in self._silent:
+                timeout = self.cfg.cluster.heartbeat_timeout
+                await self.abort(f"worker {name} stopped responding (nothing heard for {timeout:.0f} s) while {phase}")
             await self.abort(f"worker {name} disconnected while {phase}")
         if msg.header.get("type") == "error":
             self._log(f"worker {name} traceback:\n{msg.header.get('traceback', '')}")

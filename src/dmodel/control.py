@@ -1,13 +1,14 @@
 """Worker side of the control plane: one authenticated connection to the coordinator.
 
 Control messages are small JSON headers with a "type":
-  worker -> coordinator: register, ready, step_done, norm, error
+  worker -> coordinator: register, ready, step_done, norm, error, heartbeat
   coordinator -> worker: welcome, reject, assign, step, norm_total, shutdown, abort
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import queue
 from collections.abc import Callable
 from typing import Any
@@ -26,6 +27,7 @@ class ControlClient:
         self._norms: queue.Queue[Message] = queue.Queue()
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task | None = None
+        self._heartbeat: concurrent.futures.Future | None = None
         self._abort_callbacks: list[Callable[[str], None]] = []
         self.local_host: str | None = None
         self.abort_reason: str | None = None
@@ -88,6 +90,20 @@ class ControlClient:
             raise ConnectionError("not connected to the coordinator")
         self._io.run(write_message(self._writer, Message(header)), timeout=self._timeout)
 
+    def start_heartbeat(self, interval: float) -> None:
+        """Send a heartbeat every `interval` seconds from the IO thread, so a stage busy computing
+        still counts as alive while a vanished machine is noticed by the coordinator."""
+
+        async def beat() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(interval)
+                    await write_message(self._writer, Message({"type": "heartbeat"}))
+            except (ConnectionError, RuntimeError):
+                pass  # the coordinator is gone; the reader loop reports it
+
+        self._heartbeat = self._io.submit(beat())
+
     def recv(self, timeout: float | None = None) -> Message:
         try:
             return self._inbox.get(timeout=timeout)
@@ -108,6 +124,9 @@ class ControlClient:
         return float(msg.header["total"])
 
     def close(self) -> None:
+        if self._heartbeat is not None:
+            self._heartbeat.cancel()
+
         async def _close() -> None:
             if self._reader_task is not None:
                 self._reader_task.cancel()

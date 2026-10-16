@@ -136,3 +136,11 @@ def test_running_out_of_memory_is_reported_by_the_dry_run(tmp_path):
     cfg = _cfg(tmp_path, spec="tests.integration.specs:oom_spec")
     with pytest.raises(CoordinatorError, match="ran out of memory during the dry run.*fewer micro-batches"):
         launch_local(cfg, threads=1, log=_quiet)
+
+
+def test_long_steps_do_not_look_like_a_dead_worker(tmp_path):
+    # Heartbeats come from the IO thread, so a stage busy computing for longer than the
+    # heartbeat timeout still counts as alive.
+    cfg = _cfg(tmp_path, steps=2, spec="tests.integration.specs:very_slow_spec")
+    cfg = dataclasses.replace(cfg, cluster=dataclasses.replace(cfg.cluster, heartbeat_timeout=1.0))
+    assert len(launch_local(cfg, threads=1, log=_quiet).losses) == 2

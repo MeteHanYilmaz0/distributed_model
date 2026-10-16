@@ -63,6 +63,7 @@ def run_worker(opts: WorkerOptions, log: Callable[[str], None] = print) -> None:
         )
         reply = control.recv(timeout=opts.connect_timeout)
         _raise_if_stopped(reply.header)
+        control.start_heartbeat(float(reply.header["heartbeat_interval"]))
         log(f"[{opts.name}] registered, waiting for the other workers")
         assign = control.recv()
         _raise_if_stopped(assign.header)

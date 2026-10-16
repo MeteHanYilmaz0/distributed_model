@@ -12,13 +12,13 @@ from dmodel.transport.auth import client_handshake, server_handshake
 from dmodel.transport.stream import read_message, write_message
 
 
-def _cfg(expected=2, **partition):
+def _cfg(expected=2, heartbeat_timeout=10.0, **partition):
     data = {
         "run": {"name": "t", "steps": 1},
         "model": {"spec": "examples.tiny_gpt.model:spec"},
         "data": {"fn": "examples.tiny_gpt.data:batches"},
         "training": {"global_batch": 4, "micro_batches": 2, "lr": 0.01},
-        "cluster": {"expected_workers": expected},
+        "cluster": {"expected_workers": expected, "heartbeat_timeout": heartbeat_timeout},
     }
     if partition:
         data["partition"] = partition
@@ -174,3 +174,37 @@ def test_run_directories_never_collide(tmp_path):
     first = make_run_dir(tmp_path, "run")
     second = make_run_dir(tmp_path, "run")  # same name, same second
     assert first != second and first.is_dir() and second.is_dir()
+
+
+def test_a_worker_that_falls_silent_during_the_run_stops_it():
+    # A machine that loses power sends no TCP FIN; only the missing heartbeats reveal it.
+    async def scenario():
+        coordinator = Coordinator(_cfg(expected=1, heartbeat_timeout=1.0), b"tok", host="127.0.0.1", port=0,
+                                  log=lambda _: None)
+        port = await coordinator.start()
+        reply, writer = await _register(port, b"tok", "mute")  # registers, then never speaks again
+        assert reply["type"] == "welcome" and reply["heartbeat_interval"] == 0.25
+        with pytest.raises(CoordinatorError, match="mute stopped responding"):
+            await asyncio.wait_for(coordinator.run(), 10)
+        writer.close()
+        await coordinator.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_worker_that_falls_silent_before_the_run_frees_its_slot():
+    async def scenario():
+        logs = []
+        coordinator = Coordinator(_cfg(expected=2, heartbeat_timeout=0.5), b"tok", host="127.0.0.1", port=0,
+                                  log=logs.append)
+        port = await coordinator.start()
+        _, writer = await _register(port, b"tok", "pc-1")
+        await asyncio.sleep(1.5)
+        again, writer2 = await _register(port, b"tok", "pc-1")
+        assert again["type"] == "welcome", again
+        assert any("pc-1 stopped responding before the run started" in line for line in logs)
+        writer.close()
+        writer2.close()
+        await coordinator.close()
+
+    asyncio.run(scenario())
