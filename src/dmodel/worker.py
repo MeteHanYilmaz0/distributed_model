@@ -15,7 +15,7 @@ from .loading import load_object, runtime_versions, source_hash
 from .optim import build_optimizer, build_scheduler
 from .partition import PartitionPlan, StageAssignment
 from .spec import build_blocks, get_tied_parameters
-from .stage import StageConfig, StageRuntime
+from .stage import DRY_RUN_STEP, StageConfig, StageRuntime
 from .ties import resolve_ties
 from .transport import IOThread, MailboxClosed, TcpTransport
 
@@ -67,11 +67,11 @@ def run_worker(opts: WorkerOptions, log: Callable[[str], None] = print) -> None:
         assign = control.recv()
         _raise_if_stopped(assign.header)
         try:
-            stage, batches = _setup(assign.header, transport, control, opts)
+            stage, make_batches = _setup(assign.header, transport, control, opts)
             total_steps = RunConfig.from_dict(assign.header["config"]).run.steps
             control.send({"type": "ready"})
             log(f"[{opts.name}] stage {stage.cfg.stage_id} ready")
-            _train(stage, batches, control, total_steps)
+            _train(stage, make_batches, control, total_steps)
         except (WorkerAborted, WorkerError) as e:
             if isinstance(e, WorkerError):
                 _report(control, e)
@@ -112,7 +112,7 @@ def _check_hash(key: str, path: str, expected: str) -> None:
 
 def _setup(
     header: dict[str, Any], transport: TcpTransport, control: ControlClient, opts: WorkerOptions
-) -> tuple[StageRuntime, Iterator | None]:
+) -> tuple[StageRuntime, Callable[[], Iterator] | None]:
     cfg = RunConfig.from_dict(header["config"])
     t = cfg.training
     stage_id = header["stage"]["id"]
@@ -124,10 +124,13 @@ def _setup(
 
     _check_hash("model.spec", cfg.model.spec, header["hashes"]["model"])
     spec = load_object(cfg.model.spec)(cfg.model.config)
-    batches = None
+    make_batches = None
     if stage_id == 0:
         _check_hash("data.fn", cfg.data.fn, header["hashes"]["data"])
-        batches = iter(load_object(cfg.data.fn)(cfg.model.config, cfg.run.seed, t.global_batch))
+        data_fn = load_object(cfg.data.fn)
+
+        def make_batches() -> Iterator:
+            return iter(data_fn(cfg.model.config, cfg.run.seed, t.global_batch))
 
     blocks = build_blocks(spec, start, end, seed=cfg.run.seed, device=opts.device)
     by_index = {start + i: b for i, b in enumerate(blocks)}
@@ -167,30 +170,51 @@ def _setup(
         scheduler=build_scheduler(optimizer, t.lr_schedule, total_steps=cfg.run.steps, warmup_steps=t.warmup_steps),
     )
     stage.setup()
-    return stage, batches
+    return stage, make_batches
 
 
-def _train(stage: StageRuntime, batches: Iterator | None, control: ControlClient, total_steps: int) -> None:
+def _train(
+    stage: StageRuntime, make_batches: Callable[[], Iterator] | None, control: ControlClient, total_steps: int
+) -> None:
+    batches = make_batches() if make_batches is not None else None
     while True:
         msg = control.recv()
         kind = msg.header.get("type")
-        if kind == "step":
-            step = msg.header["step"]
-            batch = None
-            if batches is not None:
-                batch = next(batches, None)
-                if batch is None:
-                    raise WorkerError(f"data.fn produced only {step} batches but run.steps = {total_steps}")
-            try:
+        try:
+            if kind == "dry_run":
+                _dry_run(stage, make_batches, control)
+            elif kind == "step":
+                step = msg.header["step"]
+                batch = None
+                if batches is not None:
+                    batch = next(batches, None)
+                    if batch is None:
+                        raise WorkerError(f"data.fn produced only {step} batches but run.steps = {total_steps}")
                 loss = stage.run_step(step, batch)
-            except MailboxClosed:
-                if control.abort_reason is not None:
-                    raise WorkerAborted(control.abort_reason) from None
-                raise
-            control.send({"type": "step_done", "step": step, "loss": loss})
-        elif kind == "shutdown":
-            return
-        elif kind == "abort":
-            raise WorkerAborted(str(msg.header.get("reason")))
-        else:
-            raise WorkerError(f"unexpected message {kind!r} from the coordinator")
+                control.send({"type": "step_done", "step": step, "loss": loss})
+            elif kind == "shutdown":
+                return
+            elif kind == "abort":
+                raise WorkerAborted(str(msg.header.get("reason")))
+            else:
+                raise WorkerError(f"unexpected message {kind!r} from the coordinator")
+        except MailboxClosed:
+            if control.abort_reason is not None:
+                raise WorkerAborted(control.abort_reason) from None
+            raise
+
+
+def _dry_run(stage: StageRuntime, make_batches: Callable[[], Iterator] | None, control: ControlClient) -> None:
+    batch = None
+    if make_batches is not None:
+        batch = next(make_batches(), None)  # a fresh iterator: training still starts with the first batch
+        if batch is None:
+            raise WorkerError("data.fn produced no batches")
+    try:
+        peak = stage.dry_run(batch)
+    except torch.OutOfMemoryError as e:
+        raise WorkerError(
+            f"stage {stage.cfg.stage_id} ran out of memory during the dry run ({e}); try fewer micro-batches, "
+            "a smaller global batch, or moving blocks to workers with more memory"
+        ) from e
+    control.send({"type": "dry_run_done", "step": DRY_RUN_STEP, "peak_memory_bytes": peak})

@@ -3,6 +3,8 @@
 import itertools
 import time
 
+import torch
+
 from examples.tiny_gpt.data import batches
 from examples.tiny_gpt.model import TinyGPTSpec
 
@@ -29,3 +31,12 @@ def slow_spec(cfg):
 def two_batches(cfg, seed, global_batch):
     """A finite data function: only two global batches."""
     return list(itertools.islice(batches(cfg, seed, global_batch), 2))
+
+
+class _OutOfMemory(TinyGPTSpec):
+    def loss(self, logits, labels):
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 GiB")
+
+
+def oom_spec(cfg):
+    return _OutOfMemory(cfg)

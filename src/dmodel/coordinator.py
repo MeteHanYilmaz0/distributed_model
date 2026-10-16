@@ -20,6 +20,7 @@ from .config import RunConfig
 from .loading import load_object, runtime_versions, source_hash, version_mismatch
 from .partition import EqualParamsPartitioner, ManualPartitioner, PartitionPlan, WorkerInfo
 from .spec import block_infos, get_tied_parameters, validate_tied_parameters
+from .stage import DRY_RUN_STEP
 from .transport import AuthError, FramingError, Message
 from .transport.auth import MAX_PENDING_HANDSHAKES, server_handshake
 from .transport.stream import read_message, write_message
@@ -237,13 +238,23 @@ class Coordinator:
                 },
             )
         await self._wait_all("ready", "setting up")
+        await self._broadcast({"type": "dry_run"})
+        replies = await self._collect(DRY_RUN_STEP, "dry_run_done", "running the dry run", plan.num_stages)
+        for name in names:
+            peak = replies[name].get("peak_memory_bytes")
+            if peak is not None:
+                self._log(f"dry run: worker {name} peaked at {peak / 2**20:.0f} MiB of CUDA memory")
+        self._log("dry run passed")
 
         losses: list[float] = []
         with open(run_dir / "metrics.jsonl", "w", encoding="utf-8") as metrics:
             for step in range(cfg.run.steps):
                 start = time.monotonic()
                 await self._broadcast({"type": "step", "step": step})
-                loss = await self._collect_step(step, plan.num_stages)
+                replies = await self._collect(step, "step_done", f"running step {step}", plan.num_stages)
+                loss = next((float(h["loss"]) for h in replies.values() if h.get("loss") is not None), None)
+                if loss is None:
+                    await self.abort(f"no loss reported for step {step}")
                 elapsed = time.monotonic() - start
                 losses.append(loss)
                 metrics.write(json.dumps({"step": step, "loss": loss, "step_time_s": round(elapsed, 6)}) + "\n")
@@ -270,18 +281,18 @@ class Coordinator:
                 await self.abort(f"unexpected {msg.header.get('type')!r} from worker {name} while {phase}")
             pending.discard(name)
 
-    async def _collect_step(self, step: int, num_stages: int) -> float:
-        phase = f"running step {step}"
+    async def _collect(self, step: int, done: str, phase: str, num_stages: int) -> dict[str, dict[str, Any]]:
+        """Wait until every worker reports `done` for this step, serving gradient-norm sums meanwhile.
+        Returns each worker's report."""
         pending = set(self._workers)
-        loss: float | None = None
+        replies: dict[str, dict[str, Any]] = {}
         norms: dict[str, float] = {}
         while pending:
             name, msg = await self._next_event(phase)
             kind = msg.header.get("type")
-            if kind == "step_done" and msg.header.get("step") == step:
+            if kind == done and msg.header.get("step") == step:
                 pending.discard(name)
-                if msg.header.get("loss") is not None:
-                    loss = float(msg.header["loss"])
+                replies[name] = msg.header
             elif kind == "norm" and msg.header.get("step") == step:
                 norms[name] = float(msg.header["value"])
                 if len(norms) == num_stages:
@@ -290,9 +301,7 @@ class Coordinator:
                     norms = {}
             else:
                 await self.abort(f"unexpected {kind!r} from worker {name} while {phase}")
-        if loss is None:
-            await self.abort(f"no loss reported for step {step}")
-        return loss
+        return replies
 
     async def _send(self, name: str, header: dict[str, Any]) -> None:
         await write_message(self._workers[name].writer, Message(header))

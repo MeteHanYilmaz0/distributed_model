@@ -50,7 +50,9 @@ def _quiet(_):
 
 def test_three_worker_processes_match_the_reference_bit_for_bit(tmp_path):
     cfg = _cfg(tmp_path, schedule="1f1b")
-    result = launch_local(cfg, threads=1, log=_quiet)
+    logs = []
+    result = launch_local(cfg, threads=1, log=logs.append)
+    assert any("dry run passed" in line for line in logs)  # and it left no trace: equal losses below
     assert result.losses == _reference(cfg).losses
     assert (result.run_dir / "metrics.jsonl").read_text().count("\n") == cfg.run.steps
     assert (result.run_dir / "plan.json").exists()
@@ -128,3 +130,9 @@ def test_data_running_out_is_reported_plainly(tmp_path):
 def test_launch_local_needs_at_least_one_worker(tmp_path, workers):
     with pytest.raises(ConfigError, match=">= 1"):
         launch_local(_cfg(tmp_path), workers=workers, log=_quiet)
+
+
+def test_running_out_of_memory_is_reported_by_the_dry_run(tmp_path):
+    cfg = _cfg(tmp_path, spec="tests.integration.specs:oom_spec")
+    with pytest.raises(CoordinatorError, match="ran out of memory during the dry run.*fewer micro-batches"):
+        launch_local(cfg, threads=1, log=_quiet)
