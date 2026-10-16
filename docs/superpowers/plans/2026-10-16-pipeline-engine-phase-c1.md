@@ -5402,7 +5402,7 @@ def _dry_run(stage: StageRuntime, make_batches: Callable[[], Iterator] | None, c
 - [ ] **Step 4: Testin geçtiğini gör**
 
 Run: `.venv/Scripts/python -m pytest tests/integration/test_cli.py -v`
-Expected: PASS (GPU'lu makinede 9 test; CUDA yoksa 8 PASS + 1 SKIPPED)
+Expected: PASS (GPU'lu makinede 8 test; CUDA yoksa 7 PASS + 1 SKIPPED)
 
 - [ ] **Step 5: Commit**
 
