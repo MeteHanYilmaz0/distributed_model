@@ -5,10 +5,12 @@ from __future__ import annotations
 import traceback
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
 
+from .checkpoint import load_stage, save_stage
 from .config import RunConfig
 from .control import ControlClient
 from .loading import load_object, runtime_versions, source_hash
@@ -68,11 +70,10 @@ def run_worker(opts: WorkerOptions, log: Callable[[str], None] = print) -> None:
         assign = control.recv()
         _raise_if_stopped(assign.header)
         try:
-            stage, make_batches = _setup(assign.header, transport, control, opts)
-            total_steps = RunConfig.from_dict(assign.header["config"]).run.steps
+            job = _setup(assign.header, transport, control, opts)
             control.send({"type": "ready"})
-            log(f"[{opts.name}] stage {stage.cfg.stage_id} ready")
-            _train(stage, make_batches, control, total_steps)
+            log(f"[{opts.name}] stage {job.stage.cfg.stage_id} ready")
+            _train(job, control)
         except (WorkerAborted, WorkerError) as e:
             if isinstance(e, WorkerError):
                 _report(control, e)
@@ -111,9 +112,15 @@ def _check_hash(key: str, path: str, expected: str) -> None:
         )
 
 
-def _setup(
-    header: dict[str, Any], transport: TcpTransport, control: ControlClient, opts: WorkerOptions
-) -> tuple[StageRuntime, Callable[[], Iterator] | None]:
+@dataclass
+class _Job:
+    stage: StageRuntime
+    block_start: int
+    total_steps: int
+    make_batches: Callable[[], Iterator] | None  # stage 0 only; a fresh iterator from the first batch
+
+
+def _setup(header: dict[str, Any], transport: TcpTransport, control: ControlClient, opts: WorkerOptions) -> _Job:
     cfg = RunConfig.from_dict(header["config"])
     t = cfg.training
     stage_id = header["stage"]["id"]
@@ -171,28 +178,33 @@ def _setup(
         scheduler=build_scheduler(optimizer, t.lr_schedule, total_steps=cfg.run.steps, warmup_steps=t.warmup_steps),
     )
     stage.setup()
-    return stage, make_batches
+    return _Job(stage, start, cfg.run.steps, make_batches)
 
 
-def _train(
-    stage: StageRuntime, make_batches: Callable[[], Iterator] | None, control: ControlClient, total_steps: int
-) -> None:
-    batches = make_batches() if make_batches is not None else None
+def _train(job: _Job, control: ControlClient) -> None:
+    stage = job.stage
+    batches = job.make_batches() if job.make_batches is not None else None
     while True:
         msg = control.recv()
         kind = msg.header.get("type")
         try:
             if kind == "dry_run":
-                _dry_run(stage, make_batches, control)
+                _dry_run(stage, job.make_batches, control)
+            elif kind == "load":
+                _load(job, msg.header, batches, control)
             elif kind == "step":
                 step = msg.header["step"]
                 batch = None
                 if batches is not None:
                     batch = next(batches, None)
                     if batch is None:
-                        raise WorkerError(f"data.fn produced only {step} batches but run.steps = {total_steps}")
+                        raise WorkerError(f"data.fn produced only {step} batches but run.steps = {job.total_steps}")
                 loss = stage.run_step(step, batch)
                 control.send({"type": "step_done", "step": step, "loss": loss})
+            elif kind == "save":
+                files = save_stage(Path(msg.header["dir"]), stage, job.block_start)
+                scheduler = stage.scheduler.state_dict() if stage.scheduler is not None and stage.cfg.is_first else None
+                control.send({"type": "saved", "step": msg.header["step"], "files": files, "scheduler": scheduler})
             elif kind == "shutdown":
                 return
             elif kind == "abort":
@@ -203,6 +215,29 @@ def _train(
             if control.abort_reason is not None:
                 raise WorkerAborted(control.abort_reason) from None
             raise
+
+
+def _load(job: _Job, header: dict[str, Any], batches: Iterator | None, control: ControlClient) -> None:
+    """Continue from a checkpoint: weights, optimizer, LR schedule, data position, and the RNG
+    when this stage owns the same blocks as when it was saved."""
+    stage = job.stage
+    done = header["completed_steps"]
+    old = {row[0]: row for row in header["plan"]}
+    end = job.block_start + len(stage.blocks)
+    same_blocks = len(old) == stage.cfg.num_stages and old.get(stage.cfg.stage_id, [None] * 4)[2:4] == [
+        job.block_start,
+        end,
+    ]
+    load_stage(Path(header["dir"]), stage, job.block_start, restore_rng=same_blocks)
+    if stage.scheduler is not None and header.get("scheduler") is not None:
+        stage.scheduler.load_state_dict(header["scheduler"])
+        for group, lr in zip(stage.optimizer.param_groups, stage.scheduler.get_last_lr()):
+            group["lr"] = lr
+    if batches is not None:
+        for consumed in range(done):  # the data stream continues where the checkpoint left it
+            if next(batches, None) is None:
+                raise WorkerError(f"data.fn produced only {consumed} batches but the checkpoint used {done}")
+    control.send({"type": "loaded", "step": header["step"]})
 
 
 def _dry_run(stage: StageRuntime, make_batches: Callable[[], Iterator] | None, control: ControlClient) -> None:

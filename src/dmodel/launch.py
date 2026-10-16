@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from .config import ConfigError, RunConfig
 from .coordinator import Coordinator, RunResult
@@ -25,6 +26,7 @@ def launch_local(
     threads: int | None = None,
     log: Callable[[str], None] = print,
     on_workers_started: Callable[[list[subprocess.Popen]], None] | None = None,
+    resume: str | Path | None = None,
 ) -> RunResult:
     if cfg.partition.worker_order is not None:
         raise ConfigError("partition.worker_order cannot be used with launch-local (worker names are generated)")
@@ -32,7 +34,7 @@ def launch_local(
     if n < 1:
         raise ConfigError(f"the number of workers must be >= 1, got {n}")
     cfg = dataclasses.replace(cfg, cluster=dataclasses.replace(cfg.cluster, expected_workers=n))
-    return asyncio.run(_launch(cfg, n, device, threads, log, on_workers_started))
+    return asyncio.run(_launch(cfg, n, device, threads, log, on_workers_started, resume))
 
 
 async def _launch(
@@ -42,9 +44,10 @@ async def _launch(
     threads: int | None,
     log: Callable[[str], None],
     on_workers_started: Callable[[list[subprocess.Popen]], None] | None,
+    resume: str | Path | None,
 ) -> RunResult:
     token = secrets.token_hex(16)
-    coordinator = Coordinator(cfg, token.encode(), host="127.0.0.1", port=0, log=log)
+    coordinator = Coordinator(cfg, token.encode(), host="127.0.0.1", port=0, log=log, resume=resume)
     port = await coordinator.start()
     env = {**os.environ, cfg.cluster.token_env: token}
     command = [

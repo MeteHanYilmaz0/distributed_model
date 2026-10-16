@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
+from .checkpoint import read_manifest, write_manifest
 from .config import RunConfig
 from .loading import load_object, runtime_versions, source_hash, version_mismatch
 from .partition import EqualParamsPartitioner, ManualPartitioner, PartitionPlan, WorkerInfo
@@ -54,9 +55,11 @@ class CoordinatorError(RuntimeError):
 
 @dataclass
 class RunResult:
-    losses: list[float]
+    losses: list[float]  # one per step run here, starting at first_step
     plan: PartitionPlan
     run_dir: Path
+    first_step: int = 0  # > 0 when resumed from a checkpoint
+    checkpoints: list[Path] = dataclasses.field(default_factory=list)
 
 
 @dataclass
@@ -78,8 +81,11 @@ class Coordinator:
         log: Callable[[str], None] = print,
         handshake_timeout: float = 10.0,
         max_pending_handshakes: int = MAX_PENDING_HANDSHAKES,
+        resume: str | Path | None = None,
     ) -> None:
         self.cfg = cfg
+        self._resume = Path(resume) if resume is not None else None
+        self._manifest: dict[str, Any] | None = None
         self._token = token
         self._host = host
         self._port = port
@@ -131,8 +137,21 @@ class Coordinator:
             names = cfg.partition.worker_order or [f"worker-{i}" for i in range(self.expected)]
             self._partitioner().plan(self._infos, [WorkerInfo(n) for n in names])  # validates the split
             self._hashes = {"model": source_hash(cfg.model.spec), "data": source_hash(cfg.data.fn)}
+            if self._resume is not None:
+                self._manifest = self._check_resume(read_manifest(self._resume))
         except Exception as e:
             raise CoordinatorError(f"the run cannot start: {type(e).__name__}: {e}") from e
+
+    def _check_resume(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.cfg
+        if manifest.get("model") != {"spec": cfg.model.spec, "config": cfg.model.config}:
+            raise ValueError(f"{self._resume} was saved for a different model (model.spec / model.config)")
+        if manifest.get("num_blocks") != len(self._infos):
+            raise ValueError(f"{self._resume} has {manifest.get('num_blocks')} blocks, the model has {len(self._infos)}")
+        done = manifest["completed_steps"]
+        if done >= cfg.run.steps:
+            raise ValueError(f"{self._resume} already completed {done} steps; raise run.steps to train further")
+        return manifest
 
     def _partitioner(self) -> EqualParamsPartitioner | ManualPartitioner:
         p = self.cfg.partition
@@ -271,10 +290,15 @@ class Coordinator:
             if peak is not None:
                 self._log(f"dry run: worker {name} peaked at {peak / 2**20:.0f} MiB of CUDA memory")
         self._log("dry run passed")
+        first_step = 0
+        if self._manifest is not None:
+            first_step = await self._load_checkpoint(plan.num_stages)
 
         losses: list[float] = []
+        checkpoints: list[Path] = []
+        every = cfg.checkpoint.every_steps
         with open(run_dir / "metrics.jsonl", "w", encoding="utf-8") as metrics:
-            for step in range(cfg.run.steps):
+            for step in range(first_step, cfg.run.steps):
                 start = time.monotonic()
                 await self._broadcast({"type": "step", "step": step})
                 replies = await self._collect(step, "step_done", f"running step {step}", plan.num_stages)
@@ -286,9 +310,48 @@ class Coordinator:
                 metrics.write(json.dumps({"step": step, "loss": loss, "step_time_s": round(elapsed, 6)}) + "\n")
                 metrics.flush()
                 self._log(f"step {step + 1}/{cfg.run.steps}  loss {loss:.4f}  ({elapsed:.2f} s)")
+                if every and ((step + 1) % every == 0 or step + 1 == cfg.run.steps):
+                    checkpoints.append(await self._save_checkpoint(step + 1, run_dir, rows, plan.num_stages))
         await self._broadcast({"type": "shutdown"})
         self._log(f"done, results in {run_dir}")
-        return RunResult(losses, plan, run_dir)
+        return RunResult(losses, plan, run_dir, first_step, checkpoints)
+
+    async def _save_checkpoint(self, completed: int, run_dir: Path, rows: list[list[Any]], num_stages: int) -> Path:
+        directory = Path(self.cfg.checkpoint.dir) / run_dir.name / f"step_{completed:06d}"
+        step = completed - 1
+        await self._broadcast({"type": "save", "step": step, "dir": str(directory)})
+        replies = await self._collect(step, "saved", f"saving the checkpoint after step {step}", num_stages)
+        scheduler = next((h["scheduler"] for h in replies.values() if h.get("scheduler") is not None), None)
+        write_manifest(  # last: only now is the directory a complete checkpoint
+            directory,
+            {
+                "completed_steps": completed,
+                "num_blocks": len(self._infos),
+                "plan": rows,
+                "model": {"spec": self.cfg.model.spec, "config": self.cfg.model.config},
+                "scheduler": scheduler,
+                "files": {name: h["files"] for name, h in replies.items()},
+            },
+        )
+        self._log(f"checkpoint saved: {directory}")
+        return directory
+
+    async def _load_checkpoint(self, num_stages: int) -> int:
+        manifest = self._manifest
+        done = manifest["completed_steps"]
+        await self._broadcast(
+            {
+                "type": "load",
+                "step": done - 1,
+                "dir": str(self._resume),
+                "completed_steps": done,
+                "plan": manifest["plan"],
+                "scheduler": manifest["scheduler"],
+            }
+        )
+        await self._collect(done - 1, "loaded", f"loading {self._resume}", num_stages)
+        self._log(f"resumed from {self._resume} after {done} completed steps")
+        return done
 
     async def _next_event(self, phase: str) -> tuple[str, Message]:
         name, msg = await self._events.get()

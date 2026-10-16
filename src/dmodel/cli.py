@@ -38,6 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     c = sub.add_parser("coordinator", help="run the coordinator of a training run")
     c.add_argument("--config", required=True, help="run configuration (TOML)")
     c.add_argument("--bind", help="host:port to listen on (default: cluster.coordinator)")
+    c.add_argument("--resume", help="continue from this checkpoint directory (one containing manifest.json)")
 
     w = sub.add_parser("worker", help="run a worker that joins a coordinator")
     w.add_argument("--coordinator", required=True, help="coordinator host:port")
@@ -54,19 +55,21 @@ def _parser() -> argparse.ArgumentParser:
     l.add_argument("--workers", type=int, help="number of workers (default: cluster.expected_workers)")
     l.add_argument("--device", default="cpu", help="device for every worker")
     l.add_argument("--threads", type=int, help="PyTorch CPU threads per worker")
+    l.add_argument("--resume", help="continue from this checkpoint directory (one containing manifest.json)")
     return p
 
 
 def _summary(result: RunResult) -> None:
-    print(f"final loss {result.losses[-1]:.4f} after {len(result.losses)} steps; results in {result.run_dir}")
+    steps = result.first_step + len(result.losses)
+    print(f"final loss {result.losses[-1]:.4f} after {steps} steps; results in {result.run_dir}")
 
 
-def _run_coordinator(cfg: RunConfig, bind: str | None) -> RunResult:
+def _run_coordinator(cfg: RunConfig, bind: str | None, resume: str | None) -> RunResult:
     host, port = parse_host_port(bind or cfg.cluster.coordinator)
     token = _token(cfg.cluster.token_env)
 
     async def main() -> RunResult:
-        coordinator = Coordinator(cfg, token, host=host, port=port)
+        coordinator = Coordinator(cfg, token, host=host, port=port, resume=resume)
         await coordinator.start()
         try:
             return await coordinator.run()
@@ -81,10 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     _make_working_directory_importable()
     try:
         if args.command == "coordinator":
-            _summary(_run_coordinator(load_config(args.config), args.bind))
+            _summary(_run_coordinator(load_config(args.config), args.bind, args.resume))
         elif args.command == "launch-local":
             cfg = load_config(args.config)
-            _summary(launch_local(cfg, workers=args.workers, device=args.device, threads=args.threads))
+            _summary(
+                launch_local(cfg, workers=args.workers, device=args.device, threads=args.threads, resume=args.resume)
+            )
         else:
             run_worker(
                 WorkerOptions(

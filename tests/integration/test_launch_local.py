@@ -144,3 +144,47 @@ def test_long_steps_do_not_look_like_a_dead_worker(tmp_path):
     cfg = _cfg(tmp_path, steps=2, spec="tests.integration.specs:very_slow_spec")
     cfg = dataclasses.replace(cfg, cluster=dataclasses.replace(cfg.cluster, heartbeat_timeout=1.0))
     assert len(launch_local(cfg, threads=1, log=_quiet).losses) == 2
+
+
+def _with_checkpoints(cfg, tmp_path, every):
+    return dataclasses.replace(
+        cfg, checkpoint=dataclasses.replace(cfg.checkpoint, every_steps=every, dir=str(tmp_path / "ckpt"))
+    )
+
+
+def test_resuming_continues_bit_for_bit_even_with_fewer_workers(tmp_path):
+    cfg = _with_checkpoints(_cfg(tmp_path, steps=6), tmp_path, every=3)
+    full = launch_local(cfg, threads=1, log=_quiet)
+    assert [p.name for p in full.checkpoints] == ["step_000003", "step_000006"]
+    same = launch_local(cfg, threads=1, log=_quiet, resume=full.checkpoints[0])
+    assert same.first_step == 3 and same.losses == full.losses[3:]
+    fewer = launch_local(cfg, workers=2, threads=1, log=_quiet, resume=full.checkpoints[0])  # new partition
+    assert fewer.losses == full.losses[3:]
+
+
+def test_a_run_killed_mid_training_resumes_from_its_last_checkpoint(tmp_path):
+    cfg = _with_checkpoints(_cfg(tmp_path, steps=8, spec="tests.integration.specs:slow_spec"), tmp_path, every=2)
+    procs, killed = [], []
+
+    def log(line):
+        if line.startswith("step 5/") and not killed:
+            procs[1].kill()
+            killed.append(True)
+
+    with pytest.raises(CoordinatorError, match="local-1"):
+        launch_local(cfg, threads=1, log=log, on_workers_started=procs.extend)
+    latest = max(p.parent for p in (tmp_path / "ckpt").glob("*/step_*/manifest.json"))
+    assert latest.name == "step_000004"
+    resumed = launch_local(cfg, threads=1, log=_quiet, resume=latest)
+    assert resumed.losses == _reference(cfg).losses[4:]
+
+
+def test_resume_refuses_incomplete_or_finished_checkpoints(tmp_path):
+    cfg = _with_checkpoints(_cfg(tmp_path, steps=2), tmp_path, every=2)
+    started = []
+    with pytest.raises(CoordinatorError, match="not a complete checkpoint"):
+        launch_local(cfg, log=_quiet, resume=tmp_path / "nothing", on_workers_started=started.append)
+    done = launch_local(cfg, threads=1, log=_quiet)
+    with pytest.raises(CoordinatorError, match="already completed 2 steps"):
+        launch_local(cfg, log=_quiet, resume=done.checkpoints[-1], on_workers_started=started.append)
+    assert started == []  # both refused before any worker started

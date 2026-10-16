@@ -74,3 +74,16 @@ def test_a_port_in_use_is_reported_without_a_traceback():
         result = _dmodel("worker", "--coordinator", "127.0.0.1:1", "--listen", f"127.0.0.1:{port}", env=env)
     assert result.returncode == 1
     assert "dmodel: error:" in result.stderr and "Traceback" not in result.stderr
+
+
+def test_launch_local_resumes_from_a_checkpoint(tmp_path):
+    base = Path("examples/tiny_gpt/run.toml").read_text().replace('output_dir = "runs"', f'output_dir = "{tmp_path.as_posix()}"')
+    checkpoints = f'\n[checkpoint]\nevery_steps = 2\ndir = "{(tmp_path / "ckpt").as_posix()}"\n'
+    first, longer = tmp_path / "first.toml", tmp_path / "longer.toml"
+    first.write_text(base.replace("steps = 30", "steps = 2") + checkpoints)
+    longer.write_text(base.replace("steps = 30", "steps = 4") + checkpoints)
+    assert _dmodel("launch-local", "--config", str(first), "--workers", "2", "--threads", "1").returncode == 0
+    (saved,) = (tmp_path / "ckpt").glob("*/step_000002")
+    result = _dmodel("launch-local", "--config", str(longer), "--workers", "2", "--threads", "1", "--resume", str(saved))
+    assert result.returncode == 0, result.stderr
+    assert "resumed from" in result.stdout and "step 4/4" in result.stdout and "step 1/4" not in result.stdout
