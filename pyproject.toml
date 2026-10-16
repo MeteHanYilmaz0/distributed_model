@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Pipeline-parallel training across a few ordinary machines on a LAN"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["torch>=2.3", "numpy>=1.26"]
+dependencies = ["torch>=2.3", "numpy>=1.26", "safetensors>=0.4"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-timeout>=2.3"]
