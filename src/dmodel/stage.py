@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from .ties import TieLink, init_tied_values, sync_tied_grads
 from .transport import Message, Transport
 
 GradNormReducer = Callable[[int, float], float]  # (step, local sum of squares) -> global sum
+DRY_RUN_STEP = -1  # step number of the dry run, so its messages never collide with real steps
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,34 @@ class StageRuntime:
         """One-time synchronisation before the first step: tied copies take the owner's value.
         Every stage of the pipeline must call it."""
         init_tied_values(self.tie_links, self.transport, self.cfg.stage_id, self.cfg.recv_timeout)
+
+    def dry_run(self, batch: tuple[Any, torch.Tensor] | None = None) -> int | None:
+        """One full step with learning rate 0, so out-of-memory errors show up before training
+        instead of hours into it. Every side effect is undone afterwards: optimizer and scheduler
+        state, gradients, buffers (e.g. BatchNorm statistics) and the RNG. Every stage must take
+        part. Returns the peak CUDA memory in bytes on a CUDA device, else None."""
+        cpu_rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        buffers = [(b, b.detach().clone()) for block in self.blocks for b in block.buffers()]
+        optimizer_state = copy.deepcopy(self.optimizer.state_dict())
+        scheduler_state = copy.deepcopy(self.scheduler.state_dict()) if self.scheduler is not None else None
+        for group in self.optimizer.param_groups:
+            group["lr"] = 0.0  # SGD and AdamW leave the weights exactly unchanged at lr 0
+        cuda = self.device.type == "cuda"
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(self.device)
+        self.run_step(DRY_RUN_STEP, batch)
+        peak = torch.cuda.max_memory_allocated(self.device) if cuda else None
+        self.optimizer.load_state_dict(optimizer_state)
+        if self.scheduler is not None:
+            self.scheduler.load_state_dict(scheduler_state)
+        with torch.no_grad():
+            for buffer, saved in buffers:
+                buffer.copy_(saved)
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state_all(cuda_rng)
+        return peak
 
     def run_step(self, step: int, batch: tuple[Any, torch.Tensor] | None = None) -> float | None:
         """Run one synchronous training step. Stage 0 must receive the global batch.

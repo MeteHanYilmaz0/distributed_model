@@ -61,6 +61,7 @@ def train_pipeline_inprocess(
     warmup_steps: int = 0,
     device: torch.device | str = "cpu",
     recv_timeout: float = 30.0,
+    dry_run: bool = False,
 ) -> TrainResult:
     batches = list(batches)
     infos = block_infos(spec)
@@ -122,6 +123,8 @@ def train_pipeline_inprocess(
     def run(rt: StageRuntime) -> None:
         try:
             rt.setup()
+            if dry_run and batches:
+                rt.dry_run(batches[0] if rt.cfg.is_first else None)
             for step, batch in enumerate(batches):
                 loss = rt.run_step(step, batch if rt.cfg.is_first else None)
                 if loss is not None:
