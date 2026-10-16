@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 
-from .auth import AuthError, client_handshake, server_handshake
+from .auth import MAX_PENDING_HANDSHAKES, AuthError, client_handshake, server_handshake
 from .base import message_key
 from .framing import DEFAULT_MAX_PAYLOAD_BYTES, FramingError, Message, encode
 from .iothread import IOThread
@@ -24,6 +24,7 @@ class TcpTransport:
         *,
         max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
         handshake_timeout: float = 10.0,
+        max_pending_handshakes: int = MAX_PENDING_HANDSHAKES,
     ) -> None:
         self._io = io
         self._token = token
@@ -33,6 +34,8 @@ class TcpTransport:
         self._writers: dict[str, asyncio.StreamWriter] = {}
         self._server: asyncio.base_events.Server | None = None
         self._closed = False
+        self._max_pending = max_pending_handshakes
+        self._pending = 0
 
     @property
     def mailbox(self) -> Mailbox:
@@ -47,11 +50,17 @@ class TcpTransport:
         return self._server.sockets[0].getsockname()[1]
 
     async def _handle_incoming(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._pending >= self._max_pending:  # too many strangers at once: refuse, keep serving peers
+            writer.close()
+            return
         try:
+            self._pending += 1
             try:
                 await server_handshake(reader, writer, self._token, self._handshake_timeout)
             except Exception:  # noqa: BLE001 - before authentication anyone is a stranger: just drop them
                 return
+            finally:
+                self._pending -= 1
             while True:
                 msg = await read_message(reader, max_payload_bytes=self._max_payload)
                 self._mailbox.put(message_key(msg), msg)

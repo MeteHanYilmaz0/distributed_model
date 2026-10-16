@@ -5,8 +5,9 @@ import socket
 import pytest
 import torch
 
-from dmodel.transport import IOThread, MailboxClosed, Message, TcpTransport
+from dmodel.transport import IOThread, MailboxClosed, Message, MsgType, TcpTransport
 from dmodel.transport.auth import client_handshake
+from dmodel.transport.framing import PREFIX
 from dmodel.transport.stream import read_message, write_message
 
 
@@ -147,3 +148,36 @@ def test_client_rejects_a_server_that_does_not_know_the_token(io):
     with pytest.raises(ConnectionError, match="token"):
         a.connect("fake", "127.0.0.1", port)
     server.close()
+
+
+def test_an_oversized_pre_auth_header_is_dropped_without_waiting_for_it(io):
+    # Before authentication a stranger may not make us wait for (or allocate) a large header.
+    a, b, port = _pair(io)
+    reader, writer = _raw_connect(io, port)
+
+    async def oversized():
+        await read_message(reader, max_payload_bytes=0)
+        writer.write(PREFIX.pack(b"DMDL", 1, int(MsgType.CONTROL), 100_000, 0))
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(), 3)  # b"" once the server hangs up
+
+    assert io.run(oversized(), timeout=10) == b""
+    a.connect("b", "127.0.0.1", port)
+    a.send("b", Message({"key": ["k"]}))
+    assert b.mailbox.get(("k",), timeout=5).header == {"key": ["k"]}
+
+
+def test_too_many_pending_handshakes_are_refused(io):
+    b = TcpTransport(io, b"secret", max_pending_handshakes=2)
+    port = b.listen("127.0.0.1", 0)
+    silent = [_raw_connect(io, port) for _ in range(2)]  # hold both slots without answering
+
+    async def third():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        data = await asyncio.wait_for(reader.read(), 3)
+        writer.close()
+        return data
+
+    assert io.run(third(), timeout=10) == b""
+    for _, w in silent:
+        w.close()

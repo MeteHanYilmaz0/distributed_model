@@ -21,7 +21,7 @@ from .loading import load_object, runtime_versions, source_hash, version_mismatc
 from .partition import EqualParamsPartitioner, ManualPartitioner, PartitionPlan, WorkerInfo
 from .spec import block_infos, get_tied_parameters, validate_tied_parameters
 from .transport import AuthError, FramingError, Message
-from .transport.auth import server_handshake
+from .transport.auth import MAX_PENDING_HANDSHAKES, server_handshake
 from .transport.stream import read_message, write_message
 
 
@@ -63,6 +63,7 @@ class Coordinator:
         port: int,
         log: Callable[[str], None] = print,
         handshake_timeout: float = 10.0,
+        max_pending_handshakes: int = MAX_PENDING_HANDSHAKES,
     ) -> None:
         self.cfg = cfg
         self._token = token
@@ -70,6 +71,8 @@ class Coordinator:
         self._port = port
         self._log = log
         self._handshake_timeout = handshake_timeout
+        self._max_pending = max_pending_handshakes
+        self._pending = 0
         self._workers: dict[str, _Worker] = {}
         self._events: asyncio.Queue[tuple[str, Message | None]] = asyncio.Queue()
         self._all_registered = asyncio.Event()
@@ -114,10 +117,17 @@ class Coordinator:
     # --- registration -----------------------------------------------------------------------
 
     async def _on_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._pending >= self._max_pending:  # too many strangers at once: refuse, keep serving workers
+            writer.close()
+            return
         name = None
         try:
-            await server_handshake(reader, writer, self._token, self._handshake_timeout)
-            msg = await asyncio.wait_for(read_message(reader, max_payload_bytes=0), self._handshake_timeout)
+            self._pending += 1
+            try:
+                await server_handshake(reader, writer, self._token, self._handshake_timeout)
+                msg = await asyncio.wait_for(read_message(reader, max_payload_bytes=0), self._handshake_timeout)
+            finally:
+                self._pending -= 1
             problem = self._registration_problem(msg.header)
             if problem is not None:
                 self._log(f"rejected a worker: {problem}")

@@ -94,7 +94,7 @@ def encode(msg: Message, *, max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES) 
 
 
 def decode_prefix(
-    data: bytes, *, max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES
+    data: bytes, *, max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES, max_header_bytes: int = MAX_HEADER_BYTES
 ) -> tuple[MsgType, int, int]:
     """Validate the fixed-size prefix; return (type, header_len, payload_len)."""
     if len(data) != PREFIX.size:
@@ -108,7 +108,7 @@ def decode_prefix(
         msg_type = MsgType(type_code)
     except ValueError:
         raise FramingError(f"unknown message type {type_code}") from None
-    if header_len > MAX_HEADER_BYTES:
+    if header_len > max_header_bytes:
         raise FramingError("header too large")
     if payload_len > max_payload_bytes:
         raise FramingError(f"payload of {payload_len} bytes exceeds limit {max_payload_bytes}")

@@ -151,3 +151,20 @@ def test_mixing_loopback_and_lan_data_addresses_is_rejected_before_training():
         await coordinator.close()
 
     asyncio.run(scenario())
+
+
+def test_too_many_pending_connections_to_the_coordinator_are_refused():
+    async def scenario():
+        coordinator = Coordinator(
+            _cfg(expected=1), b"tok", host="127.0.0.1", port=0, log=lambda _: None, max_pending_handshakes=1
+        )
+        port = await coordinator.start()
+        r1, w1 = await asyncio.open_connection("127.0.0.1", port)  # holds the only slot, never answers
+        await read_message(r1, max_payload_bytes=0)
+        r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+        assert await asyncio.wait_for(r2.read(), 3) == b""
+        w1.close()
+        w2.close()
+        await coordinator.close()
+
+    asyncio.run(scenario())
