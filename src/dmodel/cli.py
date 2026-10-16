@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         return 0
-    except (ConfigError, CoordinatorError, WorkerError, WorkerAborted, ConnectionError, TimeoutError) as e:
+    except (ConfigError, CoordinatorError, WorkerError, WorkerAborted, OSError) as e:  # OSError: port in use, bad host
         print(f"dmodel: error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

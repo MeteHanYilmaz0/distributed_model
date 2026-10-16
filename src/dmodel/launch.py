@@ -28,7 +28,9 @@ def launch_local(
 ) -> RunResult:
     if cfg.partition.worker_order is not None:
         raise ConfigError("partition.worker_order cannot be used with launch-local (worker names are generated)")
-    n = workers or cfg.cluster.expected_workers
+    n = cfg.cluster.expected_workers if workers is None else workers
+    if n < 1:
+        raise ConfigError(f"the number of workers must be >= 1, got {n}")
     cfg = dataclasses.replace(cfg, cluster=dataclasses.replace(cfg.cluster, expected_workers=n))
     return asyncio.run(_launch(cfg, n, device, threads, log, on_workers_started))
 
@@ -54,11 +56,13 @@ async def _launch(
     ]
     if threads:
         command += ["--threads", str(threads)]
-    procs = [subprocess.Popen([*command, "--name", f"local-{i}"], env=env) for i in range(n)]
-    if on_workers_started is not None:
-        on_workers_started(procs)
-    run = asyncio.create_task(coordinator.run())
+    procs: list[subprocess.Popen] = []
     try:
+        for i in range(n):
+            procs.append(subprocess.Popen([*command, "--name", f"local-{i}"], env=env))
+        if on_workers_started is not None:
+            on_workers_started(procs)
+        run = asyncio.create_task(coordinator.run())
         while True:
             done, _ = await asyncio.wait({run}, timeout=0.5)
             if done:
@@ -73,14 +77,15 @@ async def _launch(
                     await coordinator.abort(f"worker local-{i} exited with code {code}")
     finally:
         await coordinator.close()
-        await asyncio.to_thread(_reap, procs, 20.0)
+        await asyncio.to_thread(_reap, procs, 20.0, log)
 
 
-def _reap(procs: list[subprocess.Popen], timeout: float) -> None:
+def _reap(procs: list[subprocess.Popen], timeout: float, log: Callable[[str], None]) -> None:
     deadline = time.monotonic() + timeout
-    for p in procs:
+    for i, p in enumerate(procs):
         try:
             p.wait(max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
+            log(f"worker local-{i} did not exit within {timeout:.0f} s; killed it")

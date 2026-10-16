@@ -1,7 +1,9 @@
 """Model specs used by integration tests; worker subprocesses import them by path."""
 
+import itertools
 import time
 
+from examples.tiny_gpt.data import batches
 from examples.tiny_gpt.model import TinyGPTSpec
 
 
@@ -22,3 +24,8 @@ def exploding_spec(cfg):
 
 def slow_spec(cfg):
     return _Slow(cfg)
+
+
+def two_batches(cfg, seed, global_batch):
+    """A finite data function: only two global batches."""
+    return list(itertools.islice(batches(cfg, seed, global_batch), 2))

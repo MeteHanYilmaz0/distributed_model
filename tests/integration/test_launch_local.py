@@ -1,10 +1,11 @@
+import dataclasses
 import itertools
 import time
 
 import pytest
 
 import dmodel.coordinator
-from dmodel.config import parse_config
+from dmodel.config import ConfigError, parse_config
 from dmodel.coordinator import CoordinatorError
 from dmodel.launch import launch_local
 from dmodel.verify import TrainResult, compare_training, train_reference
@@ -74,10 +75,10 @@ def test_ties_clipping_and_lr_schedule_across_processes(tmp_path):
 
 def test_an_error_in_a_worker_stops_the_run_with_that_error(tmp_path):
     cfg = _cfg(tmp_path, spec="tests.integration.specs:exploding_spec")
-    procs = []
+    logs = []
     with pytest.raises(CoordinatorError, match="boom in loss"):
-        launch_local(cfg, threads=1, log=_quiet, on_workers_started=procs.extend)
-    assert all(p.returncode is not None for p in procs)
+        launch_local(cfg, threads=1, log=logs.append)
+    assert not any("did not exit" in line for line in logs)  # every worker stopped by itself
 
 
 def test_a_killed_worker_stops_the_run_promptly(tmp_path):
@@ -85,7 +86,10 @@ def test_a_killed_worker_stops_the_run_promptly(tmp_path):
     procs = []
     killed_at = []
 
+    logs = []
+
     def log(line):
+        logs.append(line)
         if line.startswith("step 2/") and not killed_at:
             procs[1].kill()
             killed_at.append(time.monotonic())
@@ -93,7 +97,7 @@ def test_a_killed_worker_stops_the_run_promptly(tmp_path):
     with pytest.raises(CoordinatorError, match="local-1"):
         launch_local(cfg, threads=1, log=log, on_workers_started=procs.extend)
     assert time.monotonic() - killed_at[0] < 15
-    assert all(p.returncode is not None for p in procs)
+    assert not any("did not exit" in line for line in logs)  # the survivors stopped by themselves
 
 
 def test_mismatched_model_code_is_reported_before_training(tmp_path, monkeypatch):
@@ -111,3 +115,16 @@ def test_a_broken_run_configuration_fails_before_any_worker_starts(tmp_path):
         launch_local(cfg, threads=1, log=_quiet, on_workers_started=started.append)
     assert started == []
     assert time.monotonic() - start < 10
+
+
+def test_data_running_out_is_reported_plainly(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg = dataclasses.replace(cfg, data=dataclasses.replace(cfg.data, fn="tests.integration.specs:two_batches"))
+    with pytest.raises(CoordinatorError, match="data.fn produced only 2 batches but run.steps = 4"):
+        launch_local(cfg, threads=1, log=_quiet)
+
+
+@pytest.mark.parametrize("workers", [0, -1])
+def test_launch_local_needs_at_least_one_worker(tmp_path, workers):
+    with pytest.raises(ConfigError, match=">= 1"):
+        launch_local(_cfg(tmp_path), workers=workers, log=_quiet)

@@ -5,7 +5,7 @@ import pytest
 
 from dmodel.config import parse_config
 from dmodel.control import ControlClient
-from dmodel.coordinator import Coordinator, CoordinatorError
+from dmodel.coordinator import Coordinator, CoordinatorError, make_run_dir
 from dmodel.loading import runtime_versions
 from dmodel.transport import AuthError, IOThread, Message
 from dmodel.transport.auth import client_handshake, server_handshake
@@ -168,3 +168,9 @@ def test_too_many_pending_connections_to_the_coordinator_are_refused():
         await coordinator.close()
 
     asyncio.run(scenario())
+
+
+def test_run_directories_never_collide(tmp_path):
+    first = make_run_dir(tmp_path, "run")
+    second = make_run_dir(tmp_path, "run")  # same name, same second
+    assert first != second and first.is_dir() and second.is_dir()

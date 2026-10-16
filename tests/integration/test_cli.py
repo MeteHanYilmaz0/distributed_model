@@ -1,4 +1,5 @@
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -62,3 +63,14 @@ def test_installed_command_imports_user_code_from_the_working_directory(tmp_path
     )
     assert result.returncode == 0, result.stderr
     assert "final loss" in result.stdout
+
+
+def test_a_port_in_use_is_reported_without_a_traceback():
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        env = {**os.environ, "DMODEL_TOKEN": "t"}
+        result = _dmodel("worker", "--coordinator", "127.0.0.1:1", "--listen", f"127.0.0.1:{port}", env=env)
+    assert result.returncode == 1
+    assert "dmodel: error:" in result.stderr and "Traceback" not in result.stderr

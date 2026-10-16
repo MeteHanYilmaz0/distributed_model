@@ -34,6 +34,19 @@ def _is_loopback(host: str) -> bool:
         return False  # a host name other than localhost: assume it resolves on the LAN
 
 
+def make_run_dir(output_dir: str | Path, name: str) -> Path:
+    """Create a fresh results directory "<name>-<YYYYmmdd-HHMMSS>[-N]" that no other run uses."""
+    base = Path(output_dir) / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    path, n = base, 1
+    while True:
+        try:
+            path.mkdir(parents=True)
+            return path
+        except FileExistsError:
+            n += 1
+            path = base.with_name(f"{base.name}-{n}")
+
+
 class CoordinatorError(RuntimeError):
     """The run was aborted; the message names the worker and the cause."""
 
@@ -205,8 +218,7 @@ class Coordinator:
             )
         names = list(cfg.partition.worker_order or self._workers)
         plan = self._partitioner().plan(self._infos, [WorkerInfo(n) for n in names])
-        run_dir = Path(cfg.run.output_dir) / f"{cfg.run.name}-{time.strftime('%Y%m%d-%H%M%S')}"
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = make_run_dir(cfg.run.output_dir, cfg.run.name)
         (run_dir / "plan.json").write_text(json.dumps([dataclasses.asdict(a) for a in plan.stages], indent=2))
 
         peers = {str(a.stage_id): [a.worker_id, *self._workers[a.worker_id].data_addr] for a in plan.stages}

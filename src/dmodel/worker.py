@@ -68,9 +68,10 @@ def run_worker(opts: WorkerOptions, log: Callable[[str], None] = print) -> None:
         _raise_if_stopped(assign.header)
         try:
             stage, batches = _setup(assign.header, transport, control, opts)
+            total_steps = RunConfig.from_dict(assign.header["config"]).run.steps
             control.send({"type": "ready"})
             log(f"[{opts.name}] stage {stage.cfg.stage_id} ready")
-            _train(stage, batches, control)
+            _train(stage, batches, control, total_steps)
         except (WorkerAborted, WorkerError) as e:
             if isinstance(e, WorkerError):
                 _report(control, e)
@@ -169,13 +170,17 @@ def _setup(
     return stage, batches
 
 
-def _train(stage: StageRuntime, batches: Iterator | None, control: ControlClient) -> None:
+def _train(stage: StageRuntime, batches: Iterator | None, control: ControlClient, total_steps: int) -> None:
     while True:
         msg = control.recv()
         kind = msg.header.get("type")
         if kind == "step":
             step = msg.header["step"]
-            batch = next(batches) if batches is not None else None
+            batch = None
+            if batches is not None:
+                batch = next(batches, None)
+                if batch is None:
+                    raise WorkerError(f"data.fn produced only {step} batches but run.steps = {total_steps}")
             try:
                 loss = stage.run_step(step, batch)
             except MailboxClosed:
