@@ -2,6 +2,7 @@ import json
 
 import pytest
 import torch
+from safetensors import safe_open
 
 from dmodel.checkpoint import (
     CheckpointError,
@@ -95,3 +96,39 @@ def test_manifest_round_trip_and_incomplete_checkpoints(tmp_path):
     (tmp_path / "manifest.json").write_text(json.dumps({"format": 99}))
     with pytest.raises(CheckpointError, match="format"):
         read_manifest(tmp_path)
+
+
+def test_a_cpu_stage_never_touches_cuda_state(tmp_path, monkeypatch):
+    # CUDA RNG calls on a CPU stage create a CUDA context nobody asked for, and a checkpoint that
+    # holds every visible GPU's state cannot be restored on a machine with fewer GPUs.
+    stage = _stage(CountingSpec(dropout=0.5), 0, 4)  # first: building an optimizer imports torch._dynamo
+
+    def forbidden(name):
+        def call(*args, **kwargs):
+            raise AssertionError(f"a CPU stage called torch.cuda.{name}")
+
+        return call
+
+    for name in ("get_rng_state", "set_rng_state", "get_rng_state_all", "set_rng_state_all"):
+        monkeypatch.setattr(torch.cuda, name, forbidden(name))
+    stage.dry_run(regression_batches(1)[0])
+    save_stage(tmp_path, stage, block_start=0)
+    load_stage(tmp_path, stage, block_start=0, restore_rng=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_a_gpu_stage_saves_and_restores_only_its_own_cuda_rng(tmp_path):
+    # Only the stage's device: a checkpoint from a machine with more GPUs must still load.
+    spec = CountingSpec(dropout=0.5)
+    blocks = build_blocks(spec, 0, 4, seed=0, device="cuda:0")
+    opt = build_optimizer("adamw", [p for b in blocks for p in b.parameters()], 0.05)
+    cfg = StageConfig(0, 1, 2, "gpipe", None, None)
+    stage = StageRuntime(cfg, blocks, spec, MemoryHub().transport("x"), opt, device="cuda:0")
+    torch.cuda.manual_seed(7)
+    saved = torch.cuda.get_rng_state("cuda:0")
+    save_stage(tmp_path, stage, block_start=0)
+    with safe_open(tmp_path / rng_file(0), "pt") as f:
+        assert sorted(f.keys()) == ["cpu", "cuda"]
+    torch.cuda.manual_seed(8)
+    load_stage(tmp_path, stage, block_start=0, restore_rng=True)
+    assert torch.equal(torch.cuda.get_rng_state("cuda:0"), saved)

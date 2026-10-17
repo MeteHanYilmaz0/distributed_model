@@ -1,7 +1,8 @@
 """Block-wise checkpoints: a run saved with one partition plan can resume with another.
 
 Per block i: block_<i>.safetensors (weights and buffers, by name) and block_<i>.optim.safetensors
-(optimizer state, by parameter name). Per stage: stage_<s>.rng.safetensors. The coordinator
+(optimizer state, by parameter name). Per stage: stage_<s>.rng.safetensors (the CPU generator and,
+on a CUDA stage, that one device's generator). The coordinator
 writes manifest.json last; a directory without it is an incomplete checkpoint.
 No pickle anywhere: safetensors files and JSON only.
 """
@@ -58,9 +59,11 @@ def save_stage(directory: str | Path, stage: StageRuntime, block_start: int) -> 
                 optimizer_state[f"{name}::{key}"] = _cpu(value if torch.is_tensor(value) else torch.tensor(value))
         save_file(optimizer_state, directory / optim_file(index))
         files += [block_file(index), optim_file(index)]
+    # Only the stage's own device: a CPU stage creates no CUDA context, and the machine that
+    # resumes the run may have fewer GPUs.
     rng = {"cpu": torch.get_rng_state()}
-    if torch.cuda.is_available():
-        rng.update({f"cuda{i}": s for i, s in enumerate(torch.cuda.get_rng_state_all())})
+    if stage.device.type == "cuda":
+        rng["cuda"] = torch.cuda.get_rng_state(stage.device)
     save_file(rng, directory / rng_file(stage.cfg.stage_id))
     files.append(rng_file(stage.cfg.stage_id))
     return files
@@ -88,9 +91,8 @@ def load_stage(directory: str | Path, stage: StageRuntime, block_start: int, *, 
     if restore_rng:
         rng = load_file(directory / rng_file(stage.cfg.stage_id))
         torch.set_rng_state(rng["cpu"])
-        cuda = [rng[k] for k in sorted(rng) if k.startswith("cuda")]
-        if cuda and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all(cuda)
+        if "cuda" in rng and stage.device.type == "cuda":
+            torch.cuda.set_rng_state(rng["cuda"], stage.device)
 
 
 def write_manifest(directory: str | Path, manifest: dict[str, Any]) -> None:

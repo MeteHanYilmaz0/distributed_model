@@ -97,14 +97,14 @@ class StageRuntime:
         instead of hours into it. Every side effect is undone afterwards: optimizer and scheduler
         state, gradients, buffers (e.g. BatchNorm statistics) and the RNG. Every stage must take
         part. Returns the peak CUDA memory in bytes on a CUDA device, else None."""
+        cuda = self.device.type == "cuda"  # a CPU stage leaves CUDA state alone
         cpu_rng = torch.get_rng_state()
-        cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        cuda_rng = torch.cuda.get_rng_state(self.device) if cuda else None
         buffers = [(b, b.detach().clone()) for block in self.blocks for b in block.buffers()]
         optimizer_state = copy.deepcopy(self.optimizer.state_dict())
         scheduler_state = copy.deepcopy(self.scheduler.state_dict()) if self.scheduler is not None else None
         for group in self.optimizer.param_groups:
             group["lr"] = 0.0  # SGD and AdamW leave the weights exactly unchanged at lr 0
-        cuda = self.device.type == "cuda"
         if cuda:
             torch.cuda.reset_peak_memory_stats(self.device)
         self.run_step(DRY_RUN_STEP, batch)
@@ -117,7 +117,7 @@ class StageRuntime:
                 buffer.copy_(saved)
         torch.set_rng_state(cpu_rng)
         if cuda_rng is not None:
-            torch.cuda.set_rng_state_all(cuda_rng)
+            torch.cuda.set_rng_state(cuda_rng, self.device)
         return peak
 
     def run_step(self, step: int, batch: tuple[Any, torch.Tensor] | None = None) -> float | None:

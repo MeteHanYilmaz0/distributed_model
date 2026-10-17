@@ -53,6 +53,12 @@ def run_worker(opts: WorkerOptions, log: Callable[[str], None] = print) -> None:
         # cuBLAS call (a stage whose backward starts at a Linear layer), PyTorch warns that the
         # thread has no current CUDA context and then sets the primary context itself. Harmless.
         warnings.filterwarnings("ignore", message="Attempting to run cuBLAS, but there was no current CUDA context")
+    # The first CUDA query initialises the driver while holding the GIL (about 1 s on a machine with
+    # an NVIDIA driver), which would starve the heartbeat thread. PyTorch's optimizer step makes
+    # that query even on CPU, so pay for it here, before the coordinator starts listening for
+    # heartbeats; a CUDA worker also creates its context now.
+    if torch.cuda.is_available() and torch.device(opts.device).type == "cuda":
+        torch.zeros((), device=opts.device)
     io = IOThread()
     transport = TcpTransport(io, opts.token)
     control = ControlClient(io, opts.token)
