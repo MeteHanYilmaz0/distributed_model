@@ -35,7 +35,7 @@ def two_batches(cfg, seed, global_batch):
 
 class _OutOfMemory(TinyGPTSpec):
     def loss(self, logits, labels):
-        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 GiB")
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 GiB")
 
 
 def oom_spec(cfg):

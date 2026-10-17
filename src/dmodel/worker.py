@@ -260,7 +260,7 @@ def _dry_run(stage: StageRuntime, make_batches: Callable[[], Iterator] | None, c
             raise WorkerError("data.fn produced no batches")
     try:
         peak = stage.dry_run(batch)
-    except torch.OutOfMemoryError as e:
+    except torch.cuda.OutOfMemoryError as e:  # torch.OutOfMemoryError only exists from torch 2.4
         raise WorkerError(
             f"stage {stage.cfg.stage_id} ran out of memory during the dry run ({e}); try fewer micro-batches, "
             "a smaller global batch, or moving blocks to workers with more memory"
