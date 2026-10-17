@@ -1,5 +1,7 @@
 import asyncio
+import dataclasses
 import socket
+from pathlib import Path
 
 import pytest
 
@@ -206,5 +208,81 @@ def test_a_worker_that_falls_silent_before_the_run_frees_its_slot():
         writer.close()
         writer2.close()
         await coordinator.close()
+
+    asyncio.run(scenario())
+
+
+async def _fake_worker(port, name, seen, registered=None):
+    """Answers every control message the way a worker would, without training; records them."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    await client_handshake(reader, writer, b"tok", 5)
+    header = {"type": "register", "name": name, "data_addr": ["127.0.0.1", 1], "versions": runtime_versions()}
+    await write_message(writer, Message(header))
+    answers = {
+        "assign": lambda h: {"type": "ready"},
+        "dry_run": lambda h: {"type": "dry_run_done", "step": -1, "peak_memory_bytes": None},
+        "load": lambda h: {"type": "loaded", "step": h["step"]},
+        "step": lambda h: {"type": "step_done", "step": h["step"], "loss": 1.0},
+        "save": lambda h: {"type": "saved", "step": h["step"], "files": [], "scheduler": None},
+    }
+    try:
+        while True:
+            h = (await read_message(reader, max_payload_bytes=0)).header
+            seen.append(h)
+            if h["type"] == "welcome" and registered is not None:
+                registered.set()
+            elif h["type"] in answers:
+                await write_message(writer, Message(answers[h["type"]](h)))
+            elif h["type"] != "welcome":
+                return
+    finally:
+        writer.close()
+
+
+async def _run_with_fakes(cfg, names, resume=None):
+    coordinator = Coordinator(cfg, b"tok", host="127.0.0.1", port=0, log=lambda _: None, resume=resume)
+    port = await coordinator.start()
+    seen = {name: [] for name in names}
+    fakes = []
+    for name in names:  # one at a time, so they register in this order
+        registered = asyncio.Event()
+        fakes.append(asyncio.create_task(_fake_worker(port, name, seen[name], registered)))
+        await asyncio.wait_for(registered.wait(), 5)
+    result = await asyncio.wait_for(coordinator.run(), 20)
+    await asyncio.gather(*fakes)
+    await coordinator.close()
+    return result, seen
+
+
+def _checkpointing(cfg, tmp_path, steps):
+    return dataclasses.replace(
+        cfg,
+        run=dataclasses.replace(cfg.run, steps=steps, output_dir=str(tmp_path / "runs")),
+        checkpoint=dataclasses.replace(cfg.checkpoint, every_steps=1, dir=str(tmp_path / "ckpt")),
+    )
+
+
+def test_checkpoint_paths_reach_the_workers_with_forward_slashes(tmp_path):
+    # A Linux worker reads a Windows path such as ckpt\run\step_000001 as one folder name.
+    async def scenario():
+        first, seen = await _run_with_fakes(_checkpointing(_cfg(expected=1), tmp_path, steps=1), ["w"])
+        (save,) = [h for h in seen["w"] if h["type"] == "save"]
+        assert "\\" not in save["dir"] and Path(save["dir"]) == first.checkpoints[0]
+        _, seen = await _run_with_fakes(_checkpointing(_cfg(expected=1), tmp_path, steps=2), ["w"], first.checkpoints[0])
+        (load,) = [h for h in seen["w"] if h["type"] == "load"]
+        assert "\\" not in load["dir"] and Path(load["dir"]) == first.checkpoints[0]
+
+    asyncio.run(scenario())
+
+
+def test_resuming_on_the_same_machines_gives_each_its_old_stage_whatever_the_join_order(tmp_path):
+    # Each worker saved only its own blocks on its own disk, so it must get the same blocks back.
+    async def scenario():
+        first, _ = await _run_with_fakes(_checkpointing(_cfg(), tmp_path, steps=1), ["pc-a", "pc-b"])
+        assert [a.worker_id for a in first.plan.stages] == ["pc-a", "pc-b"]
+        again, _ = await _run_with_fakes(_checkpointing(_cfg(), tmp_path, steps=2), ["pc-b", "pc-a"], first.checkpoints[0])
+        assert [(a.worker_id, a.block_start) for a in again.plan.stages] == [
+            (a.worker_id, a.block_start) for a in first.plan.stages
+        ]
 
     asyncio.run(scenario())

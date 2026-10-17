@@ -153,6 +153,12 @@ class Coordinator:
             raise ValueError(f"{self._resume} already completed {done} steps; raise run.steps to train further")
         return manifest
 
+    def _resume_order(self, names: list[str]) -> list[str]:
+        """Resuming on the same machines: give every worker the stage it had when the checkpoint
+        was saved, whatever order they joined in, since each one saved its blocks on its own disk."""
+        saved = [row[1] for row in sorted(self._manifest["plan"])]
+        return saved if sorted(saved) == sorted(names) else names
+
     def _partitioner(self) -> EqualParamsPartitioner | ManualPartitioner:
         p = self.cfg.partition
         return ManualPartitioner(p.boundaries) if p.strategy == "manual" else EqualParamsPartitioner()
@@ -263,6 +269,8 @@ class Coordinator:
                 "start them with --advertise <their LAN address> or connect them to the coordinator's LAN address"
             )
         names = list(cfg.partition.worker_order or self._workers)
+        if cfg.partition.worker_order is None and self._manifest is not None:
+            names = self._resume_order(names)
         plan = self._partitioner().plan(self._infos, [WorkerInfo(n) for n in names])
         run_dir = make_run_dir(cfg.run.output_dir, cfg.run.name)
         (run_dir / "plan.json").write_text(json.dumps([dataclasses.asdict(a) for a in plan.stages], indent=2))
@@ -319,7 +327,8 @@ class Coordinator:
     async def _save_checkpoint(self, completed: int, run_dir: Path, rows: list[list[Any]], num_stages: int) -> Path:
         directory = Path(self.cfg.checkpoint.dir) / run_dir.name / f"step_{completed:06d}"
         step = completed - 1
-        await self._broadcast({"type": "save", "step": step, "dir": str(directory)})
+        # Forward slashes: a Linux worker would read a Windows path as a single folder name.
+        await self._broadcast({"type": "save", "step": step, "dir": directory.as_posix()})
         replies = await self._collect(step, "saved", f"saving the checkpoint after step {step}", num_stages)
         scheduler = next((h["scheduler"] for h in replies.values() if h.get("scheduler") is not None), None)
         write_manifest(  # last: only now is the directory a complete checkpoint
@@ -343,7 +352,7 @@ class Coordinator:
             {
                 "type": "load",
                 "step": done - 1,
-                "dir": str(self._resume),
+                "dir": self._resume.as_posix(),
                 "completed_steps": done,
                 "plan": manifest["plan"],
                 "scheduler": manifest["scheduler"],

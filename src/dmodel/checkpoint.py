@@ -75,9 +75,14 @@ def load_stage(directory: str | Path, stage: StageRuntime, block_start: int, *, 
     directory = Path(directory)
     for offset, block in enumerate(stage.blocks):
         index = block_start + offset
+        if not (directory / block_file(index)).is_file() or not (directory / optim_file(index)).is_file():
+            raise CheckpointError(
+                f"{directory} has no files for block {index} ({block_file(index)}); this worker now owns that "
+                "block, so put a copy of the whole checkpoint folder at the same path on every machine"
+            )
         try:
             block.load_state_dict(load_file(directory / block_file(index), device=str(stage.device)))
-        except (RuntimeError, FileNotFoundError) as e:
+        except RuntimeError as e:
             raise CheckpointError(f"block {index} does not match the checkpoint in {directory}: {e}") from None
         saved = load_file(directory / optim_file(index))
         for name, param in block.named_parameters(remove_duplicate=False):

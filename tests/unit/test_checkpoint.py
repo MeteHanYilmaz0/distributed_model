@@ -132,3 +132,11 @@ def test_a_gpu_stage_saves_and_restores_only_its_own_cuda_rng(tmp_path):
     torch.cuda.manual_seed(8)
     load_stage(tmp_path, stage, block_start=0, restore_rng=True)
     assert torch.equal(torch.cuda.get_rng_state("cuda:0"), saved)
+
+
+def test_missing_block_files_are_reported_as_missing(tmp_path):
+    save_stage(tmp_path, _trained(CountingSpec(), steps=1), block_start=0)
+    (tmp_path / block_file(2)).unlink()
+    with pytest.raises(CheckpointError, match=r"has no files for block 2 .*same path on every machine"):
+        load_stage(tmp_path, _stage(CountingSpec(), 2, 4), block_start=2, restore_rng=False)
+

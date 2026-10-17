@@ -56,8 +56,9 @@ Add to the run configuration:
     dir = "checkpoints"
 
 Each worker writes its own blocks to `<dir>/<run>/step_<N>/` on its own disk; the coordinator
-writes `manifest.json` last. To resume on other machines, gather the folders into one place
-first. A run can continue with a different number of workers:
+writes `manifest.json` last. On the same machines a run resumes directly: every worker gets back
+the blocks it saved. To resume on other machines or with a different number of workers, first
+merge every machine's copy of the folder and put the merged folder at the same path on each one:
 
     dmodel launch-local --config run.toml --resume checkpoints/<run>/step_000050
     dmodel coordinator --config run.toml --resume checkpoints/<run>/step_000050
